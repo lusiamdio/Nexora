@@ -64,6 +64,10 @@ export const LegalPage: React.FC<LegalPageProps> = ({ type, onBack, theme = 'dar
         {
           heading: '5. Retention and Security Standards',
           body: `Account information is retained while your account remains active. Transactional records and cryptographic double-entry ledger audits are retained for the statutory duration required by regional financial regulations before secure archival.`
+        },
+        {
+          heading: '6. Cookies and Consent Controls',
+          body: `NEXORA uses strictly necessary HttpOnly, Secure, SameSite=None, Partitioned cookies to preserve security controls, anti-forgery verification, and consent choices. Functional, analytics, and partner marketing cookies are strictly opt-in under POPIA, NDPA, and GDPR rules and can be updated or withdrawn at any time from Cookie Preferences in the footer.`
         }
       ]
     },

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Navbar } from './components/navigation/Navbar';
 import { Footer } from './components/navigation/Footer';
 import { Hero } from './components/marketplace/Hero';
@@ -12,9 +12,16 @@ import { OrganizerPortal } from './components/organizer/OrganizerPortal';
 import { SuperAdminPlatform } from './components/admin/SuperAdminPlatform';
 import { CommunityPulse } from './components/marketplace/CommunityPulse';
 import { LegalPage } from './components/navigation/LegalPage';
+import { CookieConsentBanner } from './components/navigation/CookieConsentBanner';
 import { store } from './lib/store';
 import { supabase, isSupabaseConfigured, supabaseSignOut } from './lib/supabase';
 import { sanitizeText, clearAdminSessionToken } from './lib/security';
+import {
+  PlatformView,
+  buildPathForView,
+  parsePlatformLocation,
+  applyDynamicDocumentSeo,
+} from './lib/seoRouting';
 import { Event, Ticket, AuthUser } from './types';
 import { NexoraMapsProvider } from './components/maps/NexoraMapsProvider';
 import { NexoraVenueMap } from './components/maps/NexoraVenueMap';
@@ -69,8 +76,15 @@ const TRUSTED_COMPANIES = [
 ];
 
 export default function App() {
-  // Navigation & View Routing: Landing page / Public Marketplace appears first as requested
-  const [activeView, setActiveView] = useState<'marketplace' | 'organizer' | 'scanner' | 'admin' | 'terms' | 'privacy' | 'security' | 'event' | 'checkout' | 'wallet' | 'auth'>('marketplace');
+  const initialRoute = useMemo(() => {
+    if (typeof window === 'undefined') {
+      return { view: 'marketplace' as PlatformView, event: null, normalizedPath: '/' };
+    }
+    return parsePlatformLocation(window.location.pathname, window.location.search, store.getEvents(), false);
+  }, []);
+
+  // Navigation & View Routing: Landing page / Public Marketplace appears first unless deep-linked
+  const [activeView, setActiveView] = useState<PlatformView>(initialRoute.view);
 
   // Overall Platform Theme: 80% Black / 20% White (Dark) and 80% White / 20% Black (Light)
     // Contact & Partnership Lead Form state
@@ -86,6 +100,7 @@ export default function App() {
   // Active feature tab for interactive animated feature showcase
   const [activeFeatureIndex, setActiveFeatureIndex] = useState(0);
   const [openFaqIndex, setOpenFaqIndex] = useState<number | null>(0);
+  const [isCookiePrefsOpen, setIsCookiePrefsOpen] = useState(false);
 
 
 
@@ -164,8 +179,8 @@ export default function App() {
     };
   }, [activeView, events, selectedCategory, selectedCity, selectedFormat]);
 
-  // Modals
-  const [inspectEvent, setInspectEvent] = useState<Event | null>(null);
+  // Modals & Deep-Linked Views
+  const [inspectEvent, setInspectEvent] = useState<Event | null>(initialRoute.event);
   const [checkoutEvent, setCheckoutEvent] = useState<Event | null>(null);
   const [checkoutItems, setCheckoutItems] = useState<Array<{ tierId: string; quantity: number }>>([]);
   const [isWalletOpen, setIsWalletOpen] = useState(false);
@@ -174,16 +189,79 @@ export default function App() {
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(store.getCurrentUser());
 
+  const isApplyingPopstateRef = useRef(false);
+  const checkoutItemsRef = useRef(checkoutItems);
+  const featureTabRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const faqButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const categoryTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  useEffect(() => {
+    checkoutItemsRef.current = checkoutItems;
+  }, [checkoutItems]);
+
   // Sync state on updates
   const refreshData = () => {
     setEvents(store.getEvents());
     setTickets(store.getTickets());
   };
 
-  // Direct shared link & waitlist claim token listener
+  // Canonicalize initial incoming URL & enable seamless browser Back/Forward navigation
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (!params.get('claimToken') && window.location.pathname !== initialRoute.normalizedPath) {
+      window.history.replaceState(
+        { view: initialRoute.view, eventId: initialRoute.event?.id || null },
+        '',
+        initialRoute.normalizedPath
+      );
+    }
+
+    const handlePopState = () => {
+      isApplyingPopstateRef.current = true;
+      const liveEvents = store.getEvents();
+      const parsed = parsePlatformLocation(
+        window.location.pathname,
+        window.location.search,
+        liveEvents,
+        checkoutItemsRef.current.length > 0
+      );
+      setInspectEvent(parsed.event);
+      setActiveView(parsed.view);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [initialRoute]);
+
+  // Push browser history entries on in-app navigation so Back/Forward stays inside the platform
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (isApplyingPopstateRef.current) {
+      isApplyingPopstateRef.current = false;
+      return;
+    }
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('claimToken')) return;
+
+    const targetPath = buildPathForView(activeView, inspectEvent, checkoutEvent);
+    if (window.location.pathname !== targetPath || window.location.search) {
+      window.history.pushState(
+        {
+          view: activeView,
+          eventId: inspectEvent?.id || checkoutEvent?.id || null,
+        },
+        '',
+        targetPath
+      );
+    }
+  }, [activeView, inspectEvent, checkoutEvent]);
+
+  // Waitlist claim token listener & legacy ?event= fallback redirect
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const eventId = params.get('event');
+    const eventRef = params.get('event');
     const claimToken = params.get('claimToken');
 
     if (claimToken) {
@@ -198,8 +276,8 @@ export default function App() {
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }
       }
-    } else if (eventId) {
-      const found = events.find(e => e.id === eventId);
+    } else if (eventRef) {
+      const found = events.find(e => e.id === eventRef || e.slug === eventRef);
       if (found) {
         setInspectEvent(found);
         setActiveView('event');
@@ -210,6 +288,10 @@ export default function App() {
   // Role Route Guards & Live Supabase Auth State Synchronization:
   useEffect(() => {
     if (!isSupabaseConfigured()) return;
+
+    void store.hydrateOrdersAndTicketsFromSupabase(currentUser?.email).then((loaded) => {
+      if (loaded) setTickets(store.getTickets());
+    });
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === 'SIGNED_OUT') {
@@ -232,6 +314,9 @@ export default function App() {
         };
         store.setCurrentUser(syncedUser);
         setCurrentUser(syncedUser);
+        void store.hydrateOrdersAndTicketsFromSupabase(syncedUser.email).then((loaded) => {
+          if (loaded) setTickets(store.getTickets());
+        });
       }
     });
 
@@ -241,59 +326,27 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (currentUser?.role === 'attendee') {
+    if (currentUser?.role === 'attendee' || !currentUser) {
       if (activeView === 'organizer') {
-        setActiveView('marketplace');
-      }
-    } else if (!currentUser) {
-      if (activeView === 'organizer') {
+        if (typeof window !== 'undefined') {
+          window.history.replaceState({ view: 'marketplace', eventId: null }, '', '/');
+        }
         setActiveView('marketplace');
       }
     }
   }, [currentUser, activeView]);
 
-  // Synchronize canonical URL, og:url, robots directive, and page title across SPA states
+  // Synchronize canonical URL, og:url, robots directive, title, and Schema.org JSON-LD across views
   useEffect(() => {
-    if (typeof window === 'undefined' || typeof document === 'undefined') return;
-
-    const baseOrigin = window.location.origin;
-    const isPublicIndexableView =
-      activeView === 'marketplace' ||
-      activeView === 'event' ||
-      activeView === 'terms' ||
-      activeView === 'privacy' ||
-      activeView === 'security';
-
-    const canonicalUrl =
-      activeView === 'event' && inspectEvent
-        ? `${baseOrigin}/?event=${encodeURIComponent(inspectEvent.id)}`
-        : `${baseOrigin}${window.location.pathname === '/' ? '/' : window.location.pathname}`;
-
-    const canonicalEl = document.querySelector('link[rel="canonical"]');
-    if (canonicalEl) {
-      canonicalEl.setAttribute('href', canonicalUrl);
-    }
-
-    const ogUrlEl = document.querySelector('meta[property="og:url"]');
-    if (ogUrlEl) {
-      ogUrlEl.setAttribute('content', canonicalUrl);
-    }
-
-    const robotsEl = document.querySelector('meta[name="robots"]');
-    if (robotsEl) {
-      robotsEl.setAttribute(
-        'content',
-        isPublicIndexableView
-          ? 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1'
-          : 'noindex, nofollow'
-      );
-    }
-
-    document.title =
-      activeView === 'event' && inspectEvent
-        ? `${inspectEvent.title} — NEXORA`
-        : 'NEXORA — Event Commerce Platform';
-  }, [activeView, inspectEvent]);
+    if (typeof window === 'undefined') return;
+    applyDynamicDocumentSeo({
+      view: activeView,
+      inspectEvent,
+      checkoutEvent,
+      events,
+      origin: window.location.origin,
+    });
+  }, [activeView, inspectEvent, checkoutEvent, events]);
 
   const handleCurrencyChange = (curr: string) => {
     setCurrency(curr);
@@ -569,31 +622,67 @@ export default function App() {
               }`}>
                 
                 {/* Category Filter Tabs */}
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0 scrollbar-none">
-                  {categories.map(cat => (
-                    <button
-                      key={cat}
-                      onClick={() => setSelectedCategory(cat)}
-                      className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                        selectedCategory === cat
-                          ? (isDark ? 'bg-white text-black font-bold shadow-xs' : 'bg-black text-white font-bold shadow-xs')
-                          : (isDark 
-                              ? 'bg-[#101012] text-white/70 border border-white/20 hover:text-white hover:border-white/40' 
-                              : 'bg-neutral-100 text-black/70 border border-black/15 hover:text-black hover:border-black/30')
-                      }`}
-                    >
-                      {cat}
-                    </button>
-                  ))}
+                <div
+                  role="tablist"
+                  aria-label="Event category filters"
+                  className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0 scrollbar-none"
+                >
+                  {categories.map((cat, idx) => {
+                    const isSelected = selectedCategory === cat;
+                    return (
+                      <button
+                        key={cat}
+                        ref={(el) => {
+                          categoryTabRefs.current[idx] = el;
+                        }}
+                        type="button"
+                        role="tab"
+                        aria-selected={isSelected}
+                        tabIndex={isSelected ? 0 : -1}
+                        aria-label={`Filter by ${cat} category`}
+                        aria-description={`Shows ${cat === 'All' ? 'all available' : cat} events. Use Left and Right arrow keys to switch categories.`}
+                        onClick={() => setSelectedCategory(cat)}
+                        onKeyDown={(e) => {
+                          let nextIdx: number | null = null;
+                          if (e.key === 'ArrowRight') nextIdx = (idx + 1) % categories.length;
+                          else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + categories.length) % categories.length;
+                          else if (e.key === 'Home') nextIdx = 0;
+                          else if (e.key === 'End') nextIdx = categories.length - 1;
+                          if (nextIdx !== null) {
+                            e.preventDefault();
+                            setSelectedCategory(categories[nextIdx]);
+                            categoryTabRefs.current[nextIdx]?.focus();
+                          }
+                        }}
+                        className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                          isSelected
+                            ? (isDark ? 'bg-white text-black font-bold shadow-xs' : 'bg-black text-white font-bold shadow-xs')
+                            : (isDark 
+                                ? 'bg-[#101012] text-white/70 border border-white/20 hover:text-white hover:border-white/40' 
+                                : 'bg-neutral-100 text-black/70 border border-black/15 hover:text-black hover:border-black/30')
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    );
+                  })}
                 </div>
 
                 {/* Format Filter Segment & Grid/Map Switcher */}
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <div className={`flex items-center gap-1 p-1 rounded-lg border ${
-                    isDark ? 'bg-[#101012] border-white/20' : 'bg-neutral-100 border-black/15'
-                  }`}>
+                  <div
+                    role="group"
+                    aria-label="Catalog display mode"
+                    className={`flex items-center gap-1 p-1 rounded-lg border ${
+                      isDark ? 'bg-[#101012] border-white/20' : 'bg-neutral-100 border-black/15'
+                    }`}
+                  >
                     <button
                       type="button"
+                      tabIndex={0}
+                      aria-pressed={catalogViewMode === 'grid'}
+                      aria-label="Grid view"
+                      aria-description="Displays events as a multi-column card grid"
                       onClick={() => setCatalogViewMode('grid')}
                       className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                         catalogViewMode === 'grid'
@@ -605,6 +694,10 @@ export default function App() {
                     </button>
                     <button
                       type="button"
+                      tabIndex={0}
+                      aria-pressed={catalogViewMode === 'map'}
+                      aria-label="Map view"
+                      aria-description="Displays events on an interactive venue map"
                       onClick={() => setCatalogViewMode('map')}
                       className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap inline-flex items-center gap-1 ${
                         catalogViewMode === 'map'
@@ -617,12 +710,21 @@ export default function App() {
                     </button>
                   </div>
 
-                  <div className={`flex items-center gap-1 p-1 rounded-lg border ${
-                    isDark ? 'bg-[#101012] border-white/20' : 'bg-neutral-100 border-black/15'
-                  }`}>
+                  <div
+                    role="group"
+                    aria-label="Event format filters"
+                    className={`flex items-center gap-1 p-1 rounded-lg border ${
+                      isDark ? 'bg-[#101012] border-white/20' : 'bg-neutral-100 border-black/15'
+                    }`}
+                  >
                     {formats.map(fmt => (
                       <button
                         key={fmt.value}
+                        type="button"
+                        tabIndex={0}
+                        aria-pressed={selectedFormat === fmt.value}
+                        aria-label={`Filter format: ${fmt.label}`}
+                        aria-description={`Filters catalog to ${fmt.label} experiences`}
                         onClick={() => setSelectedFormat(fmt.value)}
                         className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                           selectedFormat === fmt.value
@@ -637,6 +739,10 @@ export default function App() {
 
                   {(searchQuery || selectedCity !== 'All Cities' || selectedCategory !== 'All' || selectedFormat !== 'All') && (
                     <button
+                      type="button"
+                      tabIndex={0}
+                      aria-label="Reset all event filters"
+                      aria-description="Clears keyword search, city, category, and format filters"
                       onClick={() => {
                         setSearchQuery('');
                         setSelectedCity('All Cities');
@@ -944,7 +1050,12 @@ export default function App() {
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
                   
                   {/* Left Column: Interactive Feature Nav Selector (Minimalist, Apple/Stripe inspired) */}
-                  <div className="lg:col-span-5 flex flex-col justify-between space-y-3">
+                  <div
+                    role="tablist"
+                    aria-label="Platform architecture subsystems"
+                    aria-orientation="vertical"
+                    className="lg:col-span-5 flex flex-col justify-between space-y-3"
+                  >
                     {[
                       {
                         idx: 0,
@@ -1000,8 +1111,39 @@ export default function App() {
                       return (
                         <div
                           key={item.idx}
+                          ref={(el) => {
+                            featureTabRefs.current[item.idx] = el;
+                          }}
+                          id={`feature-tab-${item.idx}`}
+                          role="tab"
+                          tabIndex={isActive ? 0 : -1}
+                          aria-selected={isActive}
+                          aria-controls="feature-showcase-panel"
+                          aria-label={`${item.title} — ${item.stat}`}
+                          aria-description={`${item.desc} Use Up or Down arrow keys to switch subsystem modules.`}
                           onClick={() => setActiveFeatureIndex(item.idx)}
-                          className={`p-5 rounded-2xl border transition-all duration-300 cursor-pointer relative overflow-hidden group ${
+                          onKeyDown={(e) => {
+                            let targetIdx: number | null = null;
+                            if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+                              targetIdx = (item.idx + 1) % 6;
+                            } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+                              targetIdx = (item.idx + 5) % 6;
+                            } else if (e.key === 'Home') {
+                              targetIdx = 0;
+                            } else if (e.key === 'End') {
+                              targetIdx = 5;
+                            } else if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setActiveFeatureIndex(item.idx);
+                              return;
+                            }
+                            if (targetIdx !== null) {
+                              e.preventDefault();
+                              setActiveFeatureIndex(targetIdx);
+                              featureTabRefs.current[targetIdx]?.focus();
+                            }
+                          }}
+                          className={`p-5 rounded-2xl border transition-all duration-300 cursor-pointer relative overflow-hidden group focus:outline-none focus:ring-2 focus:ring-emerald-400/70 ${
                             isActive
                               ? (isDark 
                                   ? 'bg-[#121216] border-white shadow-2xl translate-x-2' 
@@ -1047,7 +1189,13 @@ export default function App() {
                   </div>
 
                   {/* Right Column: High-Fidelity Animated Deep-Dive Display Terminal */}
-                  <div className="lg:col-span-7 flex flex-col">
+                  <div
+                    id="feature-showcase-panel"
+                    role="tabpanel"
+                    aria-labelledby={`feature-tab-${activeFeatureIndex}`}
+                    tabIndex={0}
+                    className="lg:col-span-7 flex flex-col focus:outline-none"
+                  >
                     <div className={`flex-1 rounded-2xl border p-8 sm:p-10 flex flex-col justify-between relative overflow-hidden transition-all duration-500 shadow-2xl ${
                       isDark 
                         ? 'bg-[#0A0A0E] border-white/20 text-white' 
@@ -1243,12 +1391,25 @@ export default function App() {
 
                       {/* Terminal Footer Navigation Dots */}
                       <div className="pt-6 border-t border-inherit flex items-center justify-between mt-6">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2" role="group" aria-label="Architecture module indicators">
                           {[0, 1, 2, 3, 4, 5].map((idx) => (
                             <button
                               key={idx}
+                              type="button"
+                              tabIndex={0}
                               onClick={() => setActiveFeatureIndex(idx)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'ArrowRight') {
+                                  e.preventDefault();
+                                  setActiveFeatureIndex((idx + 1) % 6);
+                                } else if (e.key === 'ArrowLeft') {
+                                  e.preventDefault();
+                                  setActiveFeatureIndex((idx + 5) % 6);
+                                }
+                              }}
                               aria-label={`View feature ${idx + 1}`}
+                              aria-description={`Selects subsystem module ${idx + 1} in the feature showcase`}
+                              aria-pressed={idx === activeFeatureIndex}
                               className={`h-1.5 rounded-full transition-all duration-300 cursor-pointer ${
                                 idx === activeFeatureIndex
                                   ? (isDark ? 'w-8 bg-white' : 'w-8 bg-black')
@@ -1448,7 +1609,7 @@ export default function App() {
                   </div>
 
                   {/* Right Column: Accordion Items */}
-                  <div className="lg:col-span-8 space-y-4">
+                  <div className="lg:col-span-8 space-y-4" role="region" aria-label="Frequently asked questions accordion">
                     {[
                       {
                         q: 'How are settlements processed?',
@@ -1474,7 +1635,7 @@ export default function App() {
                         q: 'How do refunds, ticket cancellations, and transfers work?',
                         a: 'Organizers can set granular event-level refund policies (Strict 24h, Flexible 7-Day, or No Refunds). When an attendee requests a transfer, the platform burns the existing cryptographic token and reissues a fresh, signed pass to the recipient, ensuring old tickets can never be resold or re-scanned at the entrance.',
                       },
-                    ].map((faq, idx) => {
+                    ].map((faq, idx, list) => {
                       const isOpen = openFaqIndex === idx;
                       return (
                         <div
@@ -1490,10 +1651,37 @@ export default function App() {
                           }`}
                         >
                           <button
+                            ref={(el) => {
+                              faqButtonRefs.current[idx] = el;
+                            }}
+                            id={`faq-header-${idx}`}
                             type="button"
+                            tabIndex={0}
                             onClick={() => setOpenFaqIndex(isOpen ? null : idx)}
-                            className="w-full p-6 text-left flex items-center justify-between gap-4 cursor-pointer focus:outline-none"
+                            onKeyDown={(e) => {
+                              if (e.key === 'ArrowDown') {
+                                e.preventDefault();
+                                faqButtonRefs.current[(idx + 1) % list.length]?.focus();
+                              } else if (e.key === 'ArrowUp') {
+                                e.preventDefault();
+                                faqButtonRefs.current[(idx - 1 + list.length) % list.length]?.focus();
+                              } else if (e.key === 'Home') {
+                                e.preventDefault();
+                                faqButtonRefs.current[0]?.focus();
+                              } else if (e.key === 'End') {
+                                e.preventDefault();
+                                faqButtonRefs.current[list.length - 1]?.focus();
+                              }
+                            }}
+                            className="w-full p-6 text-left flex items-center justify-between gap-4 cursor-pointer focus:outline-none focus:ring-2 focus:ring-inset focus:ring-emerald-400/70"
                             aria-expanded={isOpen}
+                            aria-controls={`faq-panel-${idx}`}
+                            aria-label={faq.q}
+                            aria-description={
+                              isOpen
+                                ? 'Expanded answer. Press Enter or Space to collapse, or Up and Down arrows to move between questions.'
+                                : 'Collapsed question. Press Enter or Space to expand answer, or Up and Down arrows to move between questions.'
+                            }
                           >
                             <span className={`text-base sm:text-lg font-black tracking-tight interactive-text ${
                               isOpen ? (isDark ? 'text-white' : 'text-black') : (isDark ? 'text-white/90' : 'text-black/90')
@@ -1511,6 +1699,9 @@ export default function App() {
                           
                           {/* Animated Accordion Content */}
                           <div
+                            id={`faq-panel-${idx}`}
+                            role="region"
+                            aria-labelledby={`faq-header-${idx}`}
                             className={`transition-all duration-300 ease-in-out px-6 ${
                               isOpen ? 'max-h-96 pb-6 opacity-100' : 'max-h-0 pb-0 opacity-0 pointer-events-none'
                             }`}
@@ -1981,6 +2172,7 @@ export default function App() {
         <Footer 
           theme={theme} 
           currentUser={currentUser}
+          onOpenCookiePreferences={() => setIsCookiePrefsOpen(true)}
           onOpenWallet={() => {
             setActiveView('wallet');
             window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2003,6 +2195,17 @@ export default function App() {
           }}
         />
       )}
+
+      <CookieConsentBanner
+        theme={theme}
+        forceOpen={isCookiePrefsOpen}
+        onCloseForceOpen={() => setIsCookiePrefsOpen(false)}
+        onOpenPrivacyPolicy={() => {
+          setIsCookiePrefsOpen(false);
+          setActiveView('privacy');
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }}
+      />
 
     </div>
     </NexoraMapsProvider>

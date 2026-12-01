@@ -193,8 +193,22 @@ export const EventDetailsPage: React.FC<EventDetailsPageProps> = ({
             </button>
 
             {/* Save to Calendar Button */}
-            <div className="relative">
+            <div
+              className="relative"
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && showCalendarMenu) {
+                  e.preventDefault();
+                  setShowCalendarMenu(false);
+                }
+              }}
+            >
               <button
+                type="button"
+                tabIndex={0}
+                aria-haspopup="menu"
+                aria-expanded={showCalendarMenu}
+                aria-label="Add event to calendar"
+                aria-description="Opens calendar integration links for Google Calendar and Outlook"
                 onClick={() => setShowCalendarMenu(!showCalendarMenu)}
                 className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
                   isDark ? 'bg-[#121214] hover:bg-[#1f1f24] text-white' : 'bg-neutral-100 hover:bg-neutral-200 text-black'
@@ -206,10 +220,14 @@ export const EventDetailsPage: React.FC<EventDetailsPageProps> = ({
               </button>
 
               {showCalendarMenu && (
-                <div className={`absolute right-0 mt-2 w-48 rounded-xl shadow-2xl py-2 z-40 ${
+                <div
+                  role="menu"
+                  aria-label="Calendar provider options"
+                  className={`absolute right-0 mt-2 w-48 rounded-xl shadow-2xl py-2 z-40 ${
                   isDark ? 'bg-black text-white' : 'bg-white text-black'
                 }`}>
                   <a
+                    role="menuitem"
                     href={getGoogleCalendarUrl()}
                     target="_blank"
                     rel="noopener noreferrer"
@@ -221,6 +239,7 @@ export const EventDetailsPage: React.FC<EventDetailsPageProps> = ({
                     Google Calendar
                   </a>
                   <a
+                    role="menuitem"
                     href={getOutlookCalendarUrl()}
                     target="_blank"
                     rel="noopener noreferrer"
@@ -237,6 +256,11 @@ export const EventDetailsPage: React.FC<EventDetailsPageProps> = ({
 
             {/* Favorite Bookmark */}
             <button
+              type="button"
+              tabIndex={0}
+              aria-pressed={isFavorite}
+              aria-label={isFavorite ? `Remove ${event.title} bookmark` : `Bookmark ${event.title}`}
+              aria-description="Saves or removes this event from your personal favorites"
               onClick={() => setIsFavorite(!isFavorite)}
               className={`p-2 rounded-lg transition-colors cursor-pointer ${
                 isFavorite 
@@ -329,22 +353,46 @@ export const EventDetailsPage: React.FC<EventDetailsPageProps> = ({
           <div className="lg:col-span-7 space-y-8">
             
             {/* Tab Navigation */}
-            <div className={`flex items-center gap-2 p-1 rounded-xl ${
-              isDark ? 'bg-[#0E0E12]' : 'bg-neutral-100'
-            }`}>
-              {(['about', 'agenda', 'lineup', 'policies'] as const).map(tabKey => (
-                <button
-                  key={tabKey}
-                  onClick={() => setActiveTab(tabKey)}
-                  className={`flex-1 py-2.5 text-xs font-bold rounded-lg transition-all capitalize cursor-pointer ${
-                    activeTab === tabKey
-                      ? (isDark ? 'bg-white text-black shadow-xs' : 'bg-black text-white shadow-xs')
-                      : (isDark ? 'text-white/60 hover:text-white' : 'text-black/60 hover:text-black')
-                  }`}
-                >
-                  {tabKey}
-                </button>
-              ))}
+            <div
+              role="tablist"
+              aria-label="Event details sections"
+              className={`flex items-center gap-2 p-1 rounded-xl ${
+                isDark ? 'bg-[#0E0E12]' : 'bg-neutral-100'
+              }`}
+            >
+              {(['about', 'agenda', 'lineup', 'policies'] as const).map((tabKey, tabIdx, tabsList) => {
+                const isSelected = activeTab === tabKey;
+                return (
+                  <button
+                    key={tabKey}
+                    type="button"
+                    role="tab"
+                    tabIndex={isSelected ? 0 : -1}
+                    aria-selected={isSelected}
+                    aria-label={`${tabKey} section`}
+                    aria-description={`Displays event ${tabKey} details. Use Left and Right arrows to switch tabs.`}
+                    onClick={() => setActiveTab(tabKey)}
+                    onKeyDown={(e) => {
+                      let nextIdx: number | null = null;
+                      if (e.key === 'ArrowRight') nextIdx = (tabIdx + 1) % tabsList.length;
+                      else if (e.key === 'ArrowLeft') nextIdx = (tabIdx - 1 + tabsList.length) % tabsList.length;
+                      else if (e.key === 'Home') nextIdx = 0;
+                      else if (e.key === 'End') nextIdx = tabsList.length - 1;
+                      if (nextIdx !== null) {
+                        e.preventDefault();
+                        setActiveTab(tabsList[nextIdx]);
+                      }
+                    }}
+                    className={`flex-1 py-2.5 text-xs font-bold rounded-lg transition-all capitalize cursor-pointer ${
+                      isSelected
+                        ? (isDark ? 'bg-white text-black shadow-xs' : 'bg-black text-white shadow-xs')
+                        : (isDark ? 'text-white/60 hover:text-white' : 'text-black/60 hover:text-black')
+                    }`}
+                  >
+                    {tabKey}
+                  </button>
+                );
+              })}
             </div>
 
             {/* TAB CONTENT: ABOUT */}
@@ -581,16 +629,24 @@ export const EventDetailsPage: React.FC<EventDetailsPageProps> = ({
                             isDark ? 'bg-[#141418]' : 'bg-neutral-100'
                           }`}>
                             <button
+                              type="button"
+                              tabIndex={0}
                               onClick={() => updateQuantity(tier.id, -1, tier.maxPerOrder)}
                               disabled={qty === 0}
+                              aria-label={`Decrease quantity for ${tier.name}`}
+                              aria-description={`Currently ${qty} tickets selected for ${tier.name}`}
                               className="w-7 h-7 rounded-lg flex items-center justify-center font-bold text-xs disabled:opacity-30 cursor-pointer"
                             >
                               <Minus className="w-3.5 h-3.5" />
                             </button>
-                            <span className="w-5 text-center font-mono font-bold text-xs">{qty}</span>
+                            <span className="w-5 text-center font-mono font-bold text-xs" aria-live="polite">{qty}</span>
                             <button
+                              type="button"
+                              tabIndex={0}
                               onClick={() => updateQuantity(tier.id, 1, Math.min(tier.maxPerOrder, tier.remaining))}
                               disabled={qty >= Math.min(tier.maxPerOrder, tier.remaining)}
+                              aria-label={`Increase quantity for ${tier.name}`}
+                              aria-description={`Currently ${qty} tickets selected for ${tier.name}`}
                               className="w-7 h-7 rounded-lg flex items-center justify-center font-bold text-xs disabled:opacity-30 cursor-pointer"
                             >
                               <Plus className="w-3.5 h-3.5" />

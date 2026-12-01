@@ -1,4 +1,14 @@
 User-agent: *
 Allow: /
+Allow: /events/
+Allow: /terms
+Allow: /privacy
+Allow: /security
 Disallow: /api/
+Disallow: /admin
+Disallow: /organizer
+Disallow: /scanner
+Disallow: /checkout
+Disallow: /wallet
+Disallow: /auth
 Disallow: /supabase_*.sql

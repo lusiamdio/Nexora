@@ -154,10 +154,21 @@ export const CommunityPulse: React.FC<CommunityPulseProps> = ({
               >
                 {/* Media Image Container with Scrim & Top Meta */}
                 <div 
-                  className={`relative w-full overflow-hidden cursor-pointer ${
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`View event ${item.eventTitle} shared by ${item.authorName}`}
+                  aria-description="Press Enter or Space to open the linked event details page"
+                  className={`relative w-full overflow-hidden cursor-pointer focus:outline-none focus:ring-2 focus:ring-emerald-400/70 ${
                     isTall ? 'aspect-[3/4]' : isPortrait ? 'aspect-[4/5]' : 'aspect-square'
                   }`}
                   onClick={() => handleEventClick(item.eventId)}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handleEventClick(item.eventId);
+                    }
+                  }}
                 >
                   <img
                     src={item.imageUrl}
@@ -174,7 +185,12 @@ export const CommunityPulse: React.FC<CommunityPulseProps> = ({
                     </span>
 
                     <button
+                      type="button"
+                      tabIndex={0}
+                      aria-label={copiedId === item.id ? 'Highlight quote copied' : `Share highlight by ${item.authorName}`}
+                      aria-description="Copies quote from this verified attendee highlight to clipboard"
                       onClick={(e) => handleShareHighlight(item.id, item.quote, e)}
+                      onKeyDown={(e) => e.stopPropagation()}
                       className="p-1.5 rounded-full backdrop-blur-md bg-black/60 text-white hover:bg-black transition-colors cursor-pointer border border-white/10"
                       title="Share highlight"
                     >
@@ -235,6 +251,11 @@ export const CommunityPulse: React.FC<CommunityPulseProps> = ({
 
                     {/* Like Button */}
                     <button
+                      type="button"
+                      tabIndex={0}
+                      aria-pressed={item.userLiked}
+                      aria-label={item.userLiked ? `Unlike post by ${item.authorName}` : `Like post by ${item.authorName}`}
+                      aria-description={`Current likes: ${item.likesCount}`}
                       onClick={(e) => handleLike(item.id, e)}
                       className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-mono transition-all cursor-pointer shrink-0 border ${
                         item.userLiked

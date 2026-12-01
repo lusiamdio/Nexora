@@ -3,9 +3,11 @@ import type { NextFunction, Request, Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type } from '@google/genai';
 import dotenv from 'dotenv';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import crypto from 'crypto';
+import Zernio from '@zernio/node';
 
 dotenv.config();
 
@@ -25,6 +27,11 @@ let creditTokenSecret =
     ? process.env.CREDIT_TOKEN_SECRET
     : crypto.randomBytes(32).toString('hex');
 
+let cookieConsentSecret =
+  process.env.COOKIE_CONSENT_SECRET && process.env.COOKIE_CONSENT_SECRET.length >= 32
+    ? process.env.COOKIE_CONSENT_SECRET
+    : crypto.randomBytes(32).toString('hex');
+
 let keyRotationGeneration = 1;
 let lastKeyRotationAt = new Date().toISOString();
 
@@ -40,12 +47,33 @@ const ADMIN_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
+const APP_CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "base-uri 'self'",
+  "object-src 'none'",
+  "form-action 'self'",
+  "script-src 'self' 'unsafe-inline' https://maps.googleapis.com https://maps.gstatic.com",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com data:",
+  "img-src 'self' data: blob: https:",
+  "connect-src 'self' https: wss: ws:",
+  "frame-src 'self' https://*.utils.com https://maps.google.com https://www.google.com",
+].join('; ');
+
 app.use((req: Request, res: Response, next: NextFunction) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=()');
+  res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=(), payment=(self), usb=(), interest-cohort=()');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
-  res.setHeader('X-XSS-Protection', '1; mode=block');
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+  res.setHeader('Origin-Agent-Cluster', '?1');
+  res.setHeader('X-XSS-Protection', '0');
+
+  if (req.path.startsWith('/api')) {
+    res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+  } else {
+    res.setHeader('Content-Security-Policy', APP_CONTENT_SECURITY_POLICY);
+  }
 
   const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
   if (isHttps) {
@@ -63,6 +91,33 @@ app.use(
     },
   })
 );
+
+function sanitizeJsonObject<T>(value: T, depth = 0): T {
+  if (depth > 12 || value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeJsonObject(item, depth + 1)) as unknown as T;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+      continue;
+    }
+    clean[k] = sanitizeJsonObject(v, depth + 1);
+  }
+  return clean as T;
+}
+
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  if (req.body && typeof req.body === 'object') {
+    req.body = sanitizeJsonObject(req.body);
+  }
+  if (req.path.startsWith('/admin') || req.path.startsWith('/privacy')) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
+  next();
+});
 
 // -------------------------------------------------------------
 // Security Utilities: Timing-Safe Compare, SSRF Guard, Rate Limiter
@@ -165,6 +220,51 @@ const aiLimiter = createRateLimiter({
   max: 20,
   message: 'AI rate limit exceeded. Please wait a minute before retrying.',
 });
+
+const privacyLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 30,
+  message: 'Too many privacy preference updates. Please wait a moment.',
+});
+
+function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader) return cookies;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const name = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (name) {
+      cookies[name] = val;
+    }
+  }
+  return cookies;
+}
+
+function verifySameOriginOrRequestedWith(req: Request): boolean {
+  const customHeader = req.headers['x-requested-with'];
+  if (typeof customHeader === 'string' && customHeader.trim() === 'NexoraWeb') {
+    return true;
+  }
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const forwardedHost =
+    typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim().toLowerCase()
+      : '';
+  const rawHost =
+    forwardedHost || (typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '');
+
+  if (originHeader && rawHost) {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      return originHost === rawHost;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
 
 app.use('/api', apiGeneralLimiter);
 
@@ -957,9 +1057,282 @@ app.get('/api/health', (_req, res) => {
 });
 
 // -------------------------------------------------------------
+// 5B. Cookie Consent Preferences & Privacy Cookie Gateway
+// -------------------------------------------------------------
+interface RuntimeCookieDescriptor {
+  id: string;
+  cookieName: string;
+  category: 'essential' | 'functional' | 'analytics' | 'marketing';
+  title: string;
+  description: string;
+  host: string;
+  partitioned: boolean;
+  httpOnly: boolean;
+  secure: boolean;
+  activeInRequest: boolean;
+  defaultEnabled: boolean;
+}
+
+interface SignedCookieConsent {
+  necessary: boolean;
+  functional: boolean;
+  analytics: boolean;
+  marketing: boolean;
+  selectedCookies: Record<string, boolean>;
+  updatedAt: string;
+  version: string;
+}
+
+function buildRuntimeCookieCatalog(req: Request): RuntimeCookieDescriptor[] {
+  const host =
+    (typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : '') ||
+    (typeof req.headers.host === 'string' ? req.headers.host.trim() : '') ||
+    'nexora.events';
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const requestCookies = parseCookieHeader(req.headers.cookie);
+
+  const descriptors: RuntimeCookieDescriptor[] = [
+    {
+      id: 'nexora_csrf_guard',
+      cookieName: 'nexora_csrf_guard',
+      category: 'essential',
+      title: 'Origin & Anti-Forgery Guard',
+      description: `Protects checkout and privacy mutations on ${host} from cross-site request forgery.`,
+      host,
+      partitioned: true,
+      httpOnly: true,
+      secure: isHttps,
+      activeInRequest: Boolean(requestCookies.nexora_csrf_guard || requestCookies.nexora_consent),
+      defaultEnabled: true,
+    },
+    {
+      id: 'nexora_consent',
+      cookieName: 'nexora_consent',
+      category: 'essential',
+      title: 'Signed Consent & Session Vault',
+      description: `HMAC-signed consent cookie preserving your privacy choices on ${host}.`,
+      host,
+      partitioned: true,
+      httpOnly: true,
+      secure: isHttps,
+      activeInRequest: Boolean(requestCookies.nexora_consent),
+      defaultEnabled: true,
+    },
+    {
+      id: 'nexora_currency_theme',
+      cookieName: 'nexora_currency_theme',
+      category: 'functional',
+      title: 'Regional Currency & Contrast Mode',
+      description: `Stores preferred African settlement currency and theme on ${host}.`,
+      host,
+      partitioned: true,
+      httpOnly: false,
+      secure: isHttps,
+      activeInRequest: Boolean(requestCookies.nexora_currency_theme),
+      defaultEnabled: false,
+    },
+    {
+      id: 'nexora_perf_telemetry',
+      cookieName: 'nexora_perf_telemetry',
+      category: 'analytics',
+      title: 'Checkout & Discovery Latency',
+      description: 'Anonymous route response timing used to optimize festival checkout speed.',
+      host,
+      partitioned: true,
+      httpOnly: true,
+      secure: isHttps,
+      activeInRequest: Boolean(requestCookies.nexora_perf_telemetry),
+      defaultEnabled: false,
+    },
+  ];
+
+  if (process.env.MAILERLITE_API_TOKEN?.trim() || process.env.ZERNIO_API_KEY?.trim()) {
+    descriptors.push({
+      id: 'nexora_event_dispatch',
+      cookieName: 'nexora_event_dispatch',
+      category: 'marketing',
+      title: 'Event Releases & Waitlist Dispatch',
+      description: 'Connects optional festival alert preferences with active dispatch channels.',
+      host,
+      partitioned: true,
+      httpOnly: true,
+      secure: isHttps,
+      activeInRequest: Boolean(requestCookies.nexora_event_dispatch),
+      defaultEnabled: false,
+    });
+  } else {
+    descriptors.push({
+      id: 'nexora_partner_alerts',
+      cookieName: 'nexora_partner_alerts',
+      category: 'marketing',
+      title: 'Partner Event Drops',
+      description: 'Optional cookie for featured promoter releases and priority ticket alerts.',
+      host,
+      partitioned: true,
+      httpOnly: true,
+      secure: isHttps,
+      activeInRequest: Boolean(requestCookies.nexora_partner_alerts),
+      defaultEnabled: false,
+    });
+  }
+
+  return descriptors;
+}
+
+function sanitizeSelectedCookies(
+  rawSelected: unknown,
+  catalog: RuntimeCookieDescriptor[],
+  fallbackFlags: { necessary: boolean; functional: boolean; analytics: boolean; marketing: boolean }
+): Record<string, boolean> {
+  const input =
+    rawSelected && typeof rawSelected === 'object' && !Array.isArray(rawSelected)
+      ? (rawSelected as Record<string, unknown>)
+      : null;
+
+  const result: Record<string, boolean> = {};
+  for (const item of catalog) {
+    if (input && Object.prototype.hasOwnProperty.call(input, item.id)) {
+      result[item.id] = Boolean(input[item.id]);
+    } else if (item.category === 'essential') {
+      result[item.id] = fallbackFlags.necessary;
+    } else if (item.category === 'functional') {
+      result[item.id] = fallbackFlags.functional;
+    } else if (item.category === 'analytics') {
+      result[item.id] = fallbackFlags.analytics;
+    } else {
+      result[item.id] = fallbackFlags.marketing;
+    }
+  }
+  return result;
+}
+
+function signCookieConsent(prefs: SignedCookieConsent): string {
+  const encoded = Buffer.from(JSON.stringify(prefs), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', cookieConsentSecret)
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifySignedCookieConsent(
+  cookieValue: string,
+  catalog: RuntimeCookieDescriptor[]
+): SignedCookieConsent | null {
+  try {
+    const parts = cookieValue.split('.');
+    if (parts.length !== 2) return null;
+    const [encoded, sig] = parts;
+    if (!encoded || !sig) return null;
+
+    const expectedSig = crypto
+      .createHmac('sha256', cookieConsentSecret)
+      .update(encoded)
+      .digest('base64url');
+    if (!timingSafeEqualNormalized(sig, expectedSig)) return null;
+
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Partial<SignedCookieConsent>;
+    if (!parsed || typeof parsed.functional !== 'boolean' || typeof parsed.analytics !== 'boolean') {
+      return null;
+    }
+    const flags = {
+      necessary: parsed.necessary !== undefined ? Boolean(parsed.necessary) : true,
+      functional: Boolean(parsed.functional),
+      analytics: Boolean(parsed.analytics),
+      marketing: Boolean(parsed.marketing),
+    };
+    return {
+      ...flags,
+      selectedCookies: sanitizeSelectedCookies(parsed.selectedCookies, catalog, flags),
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      version: typeof parsed.version === 'string' ? parsed.version : '2026.1',
+    };
+  } catch {
+    return null;
+  }
+}
+
+app.get('/api/privacy/cookie-consent', privacyLimiter, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const catalog = buildRuntimeCookieCatalog(req);
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const raw = cookies.nexora_consent;
+  if (!raw) {
+    return res.json({ consented: false, catalog });
+  }
+  const verified = verifySignedCookieConsent(raw, catalog);
+  if (!verified) {
+    return res.json({ consented: false, catalog });
+  }
+  return res.json({ consented: true, preferences: verified, catalog });
+});
+
+app.post('/api/privacy/cookie-consent', privacyLimiter, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!verifySameOriginOrRequestedWith(req)) {
+    return res.status(403).json({ error: 'Cross-site request validation failed.' });
+  }
+
+  const catalog = buildRuntimeCookieCatalog(req);
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const rawFlags = {
+    necessary: body.necessary !== undefined ? Boolean(body.necessary) : true,
+    functional: Boolean(body.functional),
+    analytics: Boolean(body.analytics),
+    marketing: Boolean(body.marketing),
+  };
+  const selectedCookies = sanitizeSelectedCookies(body.selectedCookies, catalog, rawFlags);
+
+  const hasEssential = catalog.some(
+    (c) => c.category === 'essential' && selectedCookies[c.id]
+  );
+  const hasFunctional = catalog.some(
+    (c) => c.category === 'functional' && selectedCookies[c.id]
+  );
+  const hasAnalytics = catalog.some(
+    (c) => c.category === 'analytics' && selectedCookies[c.id]
+  );
+  const hasMarketing = catalog.some(
+    (c) => c.category === 'marketing' && selectedCookies[c.id]
+  );
+
+  const preferences: SignedCookieConsent = {
+    necessary: hasEssential,
+    functional: hasFunctional,
+    analytics: hasAnalytics,
+    marketing: hasMarketing,
+    selectedCookies,
+    updatedAt: new Date().toISOString(),
+    version: '2026.1',
+  };
+
+  const signed = signCookieConsent(preferences);
+  res.setHeader(
+    'Set-Cookie',
+    `nexora_consent=${signed}; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+  return res.status(200).json({ consented: true, preferences, catalog });
+});
+
+app.delete('/api/privacy/cookie-consent', privacyLimiter, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!verifySameOriginOrRequestedWith(req)) {
+    return res.status(403).json({ error: 'Cross-site request validation failed.' });
+  }
+  const catalog = buildRuntimeCookieCatalog(req);
+  res.setHeader(
+    'Set-Cookie',
+    'nexora_consent=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned'
+  );
+  return res.status(200).json({ consented: false, catalog });
+});
+
+// -------------------------------------------------------------
 // 6. Cashless & Loyalty Credit Token Signing & Verification
 // -------------------------------------------------------------
-app.post('/api/tokens/credits/sign', (req, res) => {
+app.post('/api/tokens/credits/sign', aiLimiter, (req, res) => {
   try {
     const email = sanitizeInputString(req.body?.email, 160).toLowerCase();
     const txType = sanitizeInputString(req.body?.txType, 48) || 'mint_cashback';
@@ -1003,7 +1376,7 @@ app.post('/api/tokens/credits/sign', (req, res) => {
   }
 });
 
-app.post('/api/tokens/credits/verify', (req, res) => {
+app.post('/api/tokens/credits/verify', aiLimiter, (req, res) => {
   try {
     const tokenSignature = typeof req.body?.tokenSignature === 'string' ? req.body.tokenSignature.trim() : '';
     const parts = tokenSignature.split('.');
@@ -1043,6 +1416,12 @@ app.get('/supabase_auth_fix.sql', (_req, res) => {
 app.get('/supabase_credit_tokens_migration.sql', (_req, res) => {
   res.sendFile(path.resolve(__dirname, 'supabase_credit_tokens_migration.sql'));
 });
+app.get('/supabase_payments_wallet_migration.sql', (_req, res) => {
+  res.sendFile(path.resolve(__dirname, 'supabase_payments_wallet_migration.sql'));
+});
+app.get('/supabase_missing_backend_migration.sql', (_req, res) => {
+  res.sendFile(path.resolve(__dirname, 'supabase_missing_backend_migration.sql'));
+});
 app.get('/api/supabase/schema', (_req, res) => {
   res.sendFile(path.resolve(__dirname, 'supabase_schema.sql'));
 });
@@ -1051,6 +1430,12 @@ app.get('/api/supabase/auth-fix', (_req, res) => {
 });
 app.get('/api/supabase/credit-tokens-migration', (_req, res) => {
   res.sendFile(path.resolve(__dirname, 'supabase_credit_tokens_migration.sql'));
+});
+app.get('/api/supabase/payments-wallet-migration', (_req, res) => {
+  res.sendFile(path.resolve(__dirname, 'supabase_payments_wallet_migration.sql'));
+});
+app.get('/api/supabase/missing-backend-migration', (_req, res) => {
+  res.sendFile(path.resolve(__dirname, 'supabase_missing_backend_migration.sql'));
 });
 
 app.get('/api/supabase/status', requireAdminAuth, async (_req, res) => {
@@ -1183,6 +1568,9 @@ function buildExternalProviderKeyInventory() {
     supabase: Boolean(process.env.Supabase_anon_key?.trim() || process.env.VITE_SUPABASE_ANON_KEY?.trim()),
     maps: Boolean(process.env.GOOGLE_MAPS_API_KEY?.trim() || process.env.VITE_GOOGLE_MAPS_API_KEY?.trim()),
     mailerlite: Boolean(process.env.MAILERLITE_API_TOKEN?.trim()),
+    zernio: Boolean(process.env.ZERNIO_API_KEY?.trim()),
+    zernioWebhook: Boolean(process.env.ZERNIO_WEBHOOK_SECRET?.trim()),
+    quicket: Boolean(process.env.QUICKET_API_KEY?.trim()),
   };
 }
 
@@ -1241,6 +1629,7 @@ app.post(
     // Rotate server-side HMAC signing keys immediately (invalidates all prior session & token signatures)
     adminSessionSecret = crypto.randomBytes(32).toString('hex');
     creditTokenSecret = crypto.randomBytes(32).toString('hex');
+    cookieConsentSecret = crypto.randomBytes(32).toString('hex');
     keyRotationGeneration += 1;
     lastKeyRotationAt = new Date().toISOString();
 
@@ -1249,7 +1638,7 @@ app.post(
       req.adminSession?.method || 'passkey'
     );
 
-    const rotatedKeys = ['admin_session_secret', 'credit_token_secret'];
+    const rotatedKeys = ['admin_session_secret', 'credit_token_secret', 'cookie_consent_secret'];
     if (typeof newAnonKey === 'string' && newAnonKey.trim()) {
       rotatedKeys.push('supabase_anon_key');
     }
@@ -1622,6 +2011,468 @@ app.get('/api/mailerlite/groups', requireAdminAuth, async (_req, res) => {
   }
 });
 
+// -------------------------------------------------------------
+// 9B. Zernio Server-Side Gateway (@zernio/node SDK)
+// -------------------------------------------------------------
+function getZernioConfig(): { apiKey: string; baseUrl: string; sdkBaseUrl: string; accountId: string } | null {
+  const apiKey = process.env.ZERNIO_API_KEY?.trim() || '';
+  if (!apiKey) return null;
+  const rawBaseUrl = (process.env.ZERNIO_BASE_URL?.trim() || 'https://zernio.com/api/v1').replace(/\/+$/, '');
+  const baseUrl = isSafeHttpsUrl(rawBaseUrl) ? rawBaseUrl : 'https://zernio.com/api/v1';
+  const sdkBaseUrl = baseUrl.replace(/\/v1$/i, '') || 'https://zernio.com/api';
+  const accountId = process.env.ZERNIO_ACCOUNT_ID?.trim() || '';
+  return { apiKey, baseUrl, sdkBaseUrl, accountId };
+}
+
+function getZernioClient(cfg?: { apiKey: string; sdkBaseUrl: string } | null): Zernio | null {
+  const resolved = cfg ?? getZernioConfig();
+  if (!resolved) return null;
+  return new Zernio({
+    apiKey: resolved.apiKey,
+    baseURL: resolved.sdkBaseUrl,
+    timeout: 12_000,
+  });
+}
+
+function escapeEmailHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function resolveZernioAccountId(
+  cfg: { apiKey: string; baseUrl: string; sdkBaseUrl: string; accountId: string },
+  requestedAccountId?: string
+): Promise<string | null> {
+  const explicit = typeof requestedAccountId === 'string' ? requestedAccountId.trim() : '';
+  if (explicit && /^[a-zA-Z0-9_-]{3,80}$/.test(explicit)) {
+    return explicit;
+  }
+  if (cfg.accountId) return cfg.accountId;
+
+  const client = getZernioClient(cfg);
+  if (!client) return null;
+
+  try {
+    const result = await client.accounts.listAccounts();
+    const payload = (result?.data ?? {}) as {
+      accounts?: Array<{ _id?: string; id?: string; platform?: string; isActive?: boolean }>;
+    };
+    const list = Array.isArray(payload.accounts) ? payload.accounts : [];
+    const emailAcc =
+      list.find((a) => ['gmail', 'outlook', 'imap', 'email'].includes(String(a.platform || '').toLowerCase()) && a.isActive !== false) ||
+      list.find((a) => a.isActive !== false) ||
+      list[0];
+    return emailAcc?._id || emailAcc?.id || null;
+  } catch {
+    return null;
+  }
+}
+
+app.get('/api/zernio/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawBaseUrl = (process.env.ZERNIO_BASE_URL?.trim() || 'https://zernio.com/api/v1').replace(/\/+$/, '');
+  const baseUrl = isSafeHttpsUrl(rawBaseUrl) ? rawBaseUrl : 'https://zernio.com/api/v1';
+  return res.json({
+    configured: Boolean(process.env.ZERNIO_API_KEY?.trim()),
+    sdkInstalled: true,
+    accountIdConfigured: Boolean(process.env.ZERNIO_ACCOUNT_ID?.trim()),
+    webhookConfigured: Boolean(process.env.ZERNIO_WEBHOOK_SECRET?.trim()),
+    baseUrl,
+  });
+});
+
+const seenZernioWebhookIds = new Set<string>();
+
+app.post('/api/webhooks/zernio', (req: Request & { rawBody?: Buffer }, res) => {
+  const webhookSecret = process.env.ZERNIO_WEBHOOK_SECRET?.trim();
+  if (!webhookSecret) {
+    return res.status(503).json({ error: 'Zernio webhook secret key is not configured.' });
+  }
+
+  const signatureHeader = req.headers['x-zernio-signature'];
+  const rawSig = typeof signatureHeader === 'string' ? signatureHeader.trim() : '';
+  if (!rawSig) {
+    return res.status(401).json({ error: 'Missing X-Zernio-Signature header.' });
+  }
+
+  const providedSig = rawSig.startsWith('sha256=') ? rawSig.slice(7).trim() : rawSig;
+  const rawPayload = req.rawBody ?? Buffer.from(JSON.stringify(req.body ?? {}), 'utf8');
+  const expectedHex = crypto.createHmac('sha256', webhookSecret).update(rawPayload).digest('hex');
+  const expectedBase64 = crypto.createHmac('sha256', webhookSecret).update(rawPayload).digest('base64');
+
+  const isHexMatch = timingSafeEqualNormalized(providedSig.toLowerCase(), expectedHex);
+  const isBase64Match = timingSafeEqualNormalized(providedSig, expectedBase64);
+  if (!isHexMatch && !isBase64Match) {
+    return res.status(403).json({ error: 'Invalid Zernio webhook signature.' });
+  }
+
+  const eventName = sanitizeInputString(
+    (typeof req.headers['x-zernio-event'] === 'string' ? req.headers['x-zernio-event'] : '') ||
+      req.body?.event ||
+      req.body?.type ||
+      'webhook.event',
+    80
+  );
+  const deliveryId = sanitizeInputString(
+    (typeof req.headers['x-zernio-event-id'] === 'string' ? req.headers['x-zernio-event-id'] : '') ||
+      req.body?.id ||
+      '',
+    120
+  );
+
+  let duplicate = false;
+  if (deliveryId) {
+    if (seenZernioWebhookIds.has(deliveryId)) {
+      duplicate = true;
+    } else {
+      if (seenZernioWebhookIds.size >= 500) {
+        const oldest = seenZernioWebhookIds.values().next().value;
+        if (oldest) seenZernioWebhookIds.delete(oldest);
+      }
+      seenZernioWebhookIds.add(deliveryId);
+    }
+  }
+
+  return res.status(200).json({
+    received: true,
+    duplicate,
+    event: eventName,
+    ...(deliveryId ? { eventId: deliveryId } : {}),
+  });
+});
+
+app.get('/api/zernio/accounts', requireAdminAuth, async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const cfg = getZernioConfig();
+  const client = getZernioClient(cfg);
+  if (!cfg || !client) {
+    return res.status(503).json({ error: 'ZERNIO_API_KEY is not configured on the server.' });
+  }
+
+  try {
+    const result = await client.accounts.listAccounts();
+    return res.json(result?.data ?? { accounts: [] });
+  } catch (err: any) {
+    const status = typeof err?.statusCode === 'number' ? err.statusCode : 502;
+    console.error('Zernio accounts lookup error.');
+    return res.status(status >= 400 && status < 500 ? status : 502).json({
+      error: sanitizeInputString(err?.message || 'Failed to fetch Zernio connected accounts.', 180),
+    });
+  }
+});
+
+app.post('/api/zernio/send', requireAdminAuth, aiLimiter, async (req, res) => {
+  const cfg = getZernioConfig();
+  const client = getZernioClient(cfg);
+  if (!cfg || !client) {
+    return res.status(503).json({ error: 'ZERNIO_API_KEY is not configured on the server.' });
+  }
+
+  const toEmail = typeof req.body?.to === 'string' ? req.body.to.trim().toLowerCase() : '';
+  const toName = sanitizeInputString(req.body?.toName, 100);
+  const subject = sanitizeInputString(req.body?.subject, 180);
+  const text = sanitizeInputString(req.body?.text, 8000);
+  const requestedAccountId = typeof req.body?.accountId === 'string' ? req.body.accountId : '';
+
+  if (!isValidEmailAddress(toEmail) || !subject || !text) {
+    return res.status(400).json({ error: 'Valid recipient email, subject, and message text are required.' });
+  }
+
+  const accountId = await resolveZernioAccountId(cfg, requestedAccountId);
+  if (!accountId) {
+    return res.status(422).json({
+      error: 'No Zernio mailbox accountId is configured or connected yet. Connect a mailbox in Zernio or set ZERNIO_ACCOUNT_ID.',
+    });
+  }
+
+  try {
+    const result = await client.email.sendEmailMessage({
+      body: {
+        accountId,
+        to: [{ email: toEmail, ...(toName ? { name: toName } : {}) }],
+        subject,
+        text,
+        html: `<div style="font-family:sans-serif;line-height:1.5;color:#111"><p>${escapeEmailHtml(text).replace(/\n/g, '<br/>')}</p></div>`,
+      },
+      headers: {
+        'Idempotency-Key': crypto.randomUUID(),
+      },
+    });
+
+    const data = result?.data as { data?: { id?: string } } | undefined;
+    return res.status(200).json({
+      success: true,
+      provider: 'zernio',
+      messageId: data?.data?.id || null,
+    });
+  } catch (err: any) {
+    const status = typeof err?.statusCode === 'number' ? err.statusCode : 502;
+    console.error('Zernio email send error.');
+    return res.status(status >= 400 && status < 500 ? status : 502).json({
+      error: sanitizeInputString(err?.message || 'Failed to contact Zernio email API.', 180),
+    });
+  }
+});
+
+app.post('/api/email/send-ticket', aiLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!verifySameOriginOrRequestedWith(req)) {
+    return res.status(403).json({ error: 'Cross-site request validation failed.' });
+  }
+
+  const customerEmail = typeof req.body?.customerEmail === 'string' ? req.body.customerEmail.trim().toLowerCase() : '';
+  const customerName = sanitizeInputString(req.body?.customerName, 100) || 'Attendee';
+  const eventTitle = sanitizeInputString(req.body?.eventTitle, 160);
+  const orderReference = sanitizeInputString(req.body?.orderReference, 64);
+  const requestedProvider = typeof req.body?.provider === 'string' ? req.body.provider.trim().toLowerCase() : 'auto';
+  const rawTickets = Array.isArray(req.body?.tickets) ? req.body.tickets.slice(0, 20) : [];
+
+  if (!isValidEmailAddress(customerEmail) || !eventTitle || !orderReference) {
+    return res.status(400).json({ error: 'Valid customerEmail, eventTitle, and orderReference are required.' });
+  }
+
+  const sanitizedTickets: Array<{ ticketCode: string; tierName: string; eventVenue: string }> = rawTickets
+    .map((t: unknown) => {
+      const rec = t && typeof t === 'object' ? (t as Record<string, unknown>) : {};
+      return {
+        ticketCode: sanitizeInputString(rec.ticketCode, 40),
+        tierName: sanitizeInputString(rec.tierName, 80) || 'General Admission',
+        eventVenue: sanitizeInputString(rec.eventVenue, 120),
+      };
+    })
+    .filter((t: { ticketCode: string }) => Boolean(t.ticketCode));
+
+  const zernioCfg = getZernioConfig();
+  const mailerLiteToken = process.env.MAILERLITE_API_TOKEN?.trim() || '';
+
+  const deliveries: Array<{ provider: string; ok: boolean; detail?: string }> = [];
+
+  if (zernioCfg && (requestedProvider === 'auto' || requestedProvider === 'zernio')) {
+    const zernioClient = getZernioClient(zernioCfg);
+    const accountId = await resolveZernioAccountId(zernioCfg);
+    if (zernioClient && accountId) {
+      const ticketSummaryText = sanitizedTickets.length
+        ? sanitizedTickets.map((t) => `- ${t.ticketCode} (${t.tierName})`).join('\n')
+        : `Order Reference: ${orderReference}`;
+      const ticketSummaryHtml = sanitizedTickets.length
+        ? `<ul>${sanitizedTickets
+            .map(
+              (t) =>
+                `<li><strong>${escapeEmailHtml(t.ticketCode)}</strong> — ${escapeEmailHtml(t.tierName)}${
+                  t.eventVenue ? ` (${escapeEmailHtml(t.eventVenue)})` : ''
+                }</li>`
+            )
+            .join('')}</ul>`
+        : `<p>Order Reference: <strong>${escapeEmailHtml(orderReference)}</strong></p>`;
+
+      try {
+        await zernioClient.email.sendEmailMessage({
+          body: {
+            accountId,
+            to: [{ email: customerEmail, name: customerName }],
+            subject: `Your NEXORA Ticket Pass — ${eventTitle} (${orderReference})`,
+            text: `Hi ${customerName},\n\nYour order ${orderReference} for ${eventTitle} is confirmed.\n\nIssued Passes:\n${ticketSummaryText}\n\nPresent your QR pass at the venue gate.`,
+            html: `<div style="font-family:sans-serif;line-height:1.5;color:#111"><h2>NEXORA Digital Pass Confirmation</h2><p>Hi ${escapeEmailHtml(customerName)},</p><p>Your order <strong>${escapeEmailHtml(orderReference)}</strong> for <strong>${escapeEmailHtml(eventTitle)}</strong> is confirmed.</p>${ticketSummaryHtml}<p>Present your QR pass in My Tickets at the venue gate.</p></div>`,
+          },
+          headers: {
+            'Idempotency-Key': crypto.randomUUID(),
+          },
+        });
+        deliveries.push({
+          provider: 'zernio',
+          ok: true,
+          detail: 'sent',
+        });
+      } catch (err: any) {
+        const statusCode = typeof err?.statusCode === 'number' ? err.statusCode : 0;
+        deliveries.push({
+          provider: 'zernio',
+          ok: false,
+          detail: statusCode ? `status_${statusCode}` : 'network_error',
+        });
+      }
+    } else {
+      deliveries.push({ provider: 'zernio', ok: false, detail: 'missing_mailbox_account_id' });
+    }
+  }
+
+  if (
+    mailerLiteToken &&
+    (requestedProvider === 'mailerlite' ||
+      (requestedProvider === 'auto' && !deliveries.some((d) => d.ok)))
+  ) {
+    try {
+      const mlRes = await fetch(`${MAILERLITE_API_BASE}/subscribers`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${mailerLiteToken}`,
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          email: customerEmail,
+          fields: {
+            name: customerName,
+            last_order_reference: orderReference,
+          },
+        }),
+        signal: AbortSignal.timeout(8_000),
+      });
+      deliveries.push({
+        provider: 'mailerlite',
+        ok: mlRes.ok,
+        detail: mlRes.ok ? 'subscriber_synced' : `status_${mlRes.status}`,
+      });
+    } catch {
+      deliveries.push({ provider: 'mailerlite', ok: false, detail: 'network_error' });
+    }
+  }
+
+  const delivered = deliveries.some((d) => d.ok);
+  return res.status(200).json({
+    delivered,
+    providersConfigured: {
+      zernio: Boolean(zernioCfg),
+      mailerlite: Boolean(mailerLiteToken),
+    },
+    deliveries,
+  });
+});
+
+// -------------------------------------------------------------
+// 10B. Quicket Event & Ticketing API Server Gateway
+// -------------------------------------------------------------
+function getQuicketConfig(): { apiKey: string; userToken: string; baseUrl: string } | null {
+  const apiKey = process.env.QUICKET_API_KEY?.trim() || '';
+  const userToken = process.env.QUICKET_USER_TOKEN?.trim() || '';
+  const rawBaseUrl = (process.env.QUICKET_BASE_URL?.trim() || 'https://api.quicket.co.za').replace(/\/+$/, '');
+  const baseUrl = isSafeHttpsUrl(rawBaseUrl) ? rawBaseUrl : 'https://api.quicket.co.za';
+  if (!apiKey) return null;
+  return { apiKey, userToken, baseUrl };
+}
+
+app.get('/api/quicket/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawBaseUrl = (process.env.QUICKET_BASE_URL?.trim() || 'https://api.quicket.co.za').replace(/\/+$/, '');
+  const baseUrl = isSafeHttpsUrl(rawBaseUrl) ? rawBaseUrl : 'https://api.quicket.co.za';
+  return res.json({
+    configured: Boolean(process.env.QUICKET_API_KEY?.trim()),
+    userTokenConfigured: Boolean(process.env.QUICKET_USER_TOKEN?.trim()),
+    baseUrl,
+  });
+});
+
+app.get('/api/quicket/events', aiLimiter, async (req, res) => {
+  const cfg = getQuicketConfig();
+  if (!cfg) {
+    return res.status(503).json({ error: 'QUICKET_API_KEY is not configured on the server.' });
+  }
+
+  const rawPage = Number(req.query?.page);
+  const page = Number.isFinite(rawPage) ? Math.min(Math.max(Math.trunc(rawPage), 1), 100) : 1;
+  const rawPageSize = Number(req.query?.pageSize);
+  const pageSize = Number.isFinite(rawPageSize) ? Math.min(Math.max(Math.trunc(rawPageSize), 1), 50) : 20;
+  const searchQuery = sanitizeInputString(req.query?.q, 100);
+
+  try {
+    const target = new URL(`${cfg.baseUrl}/api/events`);
+    target.searchParams.set('api_key', cfg.apiKey);
+    target.searchParams.set('page', String(page));
+    target.searchParams.set('pageSize', String(pageSize));
+    if (searchQuery) {
+      target.searchParams.set('query', searchQuery);
+    }
+
+    const response = await fetch(target.toString(), {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) {
+      return res.status(502).json({ error: `Quicket API returned status ${response.status}.` });
+    }
+    const payload = await response.json();
+    return res.json(payload);
+  } catch {
+    console.error('Quicket events lookup failed.');
+    return res.status(502).json({ error: 'Failed to fetch events from Quicket API.' });
+  }
+});
+
+app.get('/api/quicket/events/:eventId', aiLimiter, async (req, res) => {
+  const eventId = typeof req.params?.eventId === 'string' ? req.params.eventId.trim() : '';
+  if (!/^\d{1,20}$/.test(eventId)) {
+    return res.status(400).json({ error: 'Quicket eventId must be a numeric identifier.' });
+  }
+
+  const cfg = getQuicketConfig();
+  if (!cfg) {
+    return res.status(503).json({ error: 'QUICKET_API_KEY is not configured on the server.' });
+  }
+
+  try {
+    const target = new URL(`${cfg.baseUrl}/api/events/${eventId}`);
+    target.searchParams.set('api_key', cfg.apiKey);
+
+    const response = await fetch(target.toString(), {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) {
+      return res.status(response.status === 404 ? 404 : 502).json({
+        error: `Quicket API returned status ${response.status}.`,
+      });
+    }
+    const payload = await response.json();
+    return res.json(payload);
+  } catch {
+    console.error('Quicket event detail lookup failed.');
+    return res.status(502).json({ error: 'Failed to fetch event details from Quicket API.' });
+  }
+});
+
+app.get('/api/quicket/events/:eventId/guests', requireAdminAuth, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const eventId = typeof req.params?.eventId === 'string' ? req.params.eventId.trim() : '';
+  if (!/^\d{1,20}$/.test(eventId)) {
+    return res.status(400).json({ error: 'Quicket eventId must be a numeric identifier.' });
+  }
+
+  const cfg = getQuicketConfig();
+  if (!cfg || !cfg.userToken) {
+    return res.status(503).json({
+      error: 'QUICKET_API_KEY and QUICKET_USER_TOKEN must be configured on the server for guest sync.',
+    });
+  }
+
+  try {
+    const target = new URL(`${cfg.baseUrl}/api/events/${eventId}/guests`);
+    target.searchParams.set('api_key', cfg.apiKey);
+
+    const response = await fetch(target.toString(), {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        usertoken: cfg.userToken,
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) {
+      return res.status(502).json({ error: `Quicket guest API returned status ${response.status}.` });
+    }
+    const payload = await response.json();
+    return res.json(payload);
+  } catch {
+    console.error('Quicket guest list sync failed.');
+    return res.status(502).json({ error: 'Failed to fetch Quicket event guests.' });
+  }
+});
+
 // Return JSON 404 for unmatched /api routes instead of falling through to the SPA catch-all
 app.use('/api', (_req, res) => {
   return res.status(404).json({ error: 'API route not found.' });
@@ -1640,14 +2491,143 @@ app.use('/api', (err: any, _req: Request, res: Response, _next: NextFunction) =>
 });
 
 // -------------------------------------------------------------
-// 10. SEO Crawlability: Dynamic robots.txt & sitemap.xml
+// 10. SEO Crawlability, Canonical Redirects, Sitemap & SSR Meta
 // -------------------------------------------------------------
+interface SeoPageDescriptor {
+  path: string;
+  title: string;
+  description: string;
+  indexable: boolean;
+  priority: string;
+}
+
+const FLAGSHIP_EVENT_SEO_CATALOG: Array<{
+  slug: string;
+  id: string;
+  title: string;
+  description: string;
+  city: string;
+  country: string;
+  startDate: string;
+}> = [
+  {
+    slug: 'cape-town-vibes-festival-2026',
+    id: 'evt-cape-town-vibes-2026',
+    title: 'Cape Town Vibes Festival 2026 | Tickets & Event Info — NEXORA',
+    description:
+      'The premier open-air festival celebrating African electronic and live music under Table Mountain at Green Point Track, Cape Town.',
+    city: 'Cape Town',
+    country: 'South Africa',
+    startDate: '2026-11-14T14:00:00Z',
+  },
+  {
+    slug: 'africa-tech-innovation-summit-nairobi-2026',
+    id: 'evt-africa-tech-summit-2026',
+    title: 'Africa Tech & Innovation Summit Nairobi 2026 | Tickets — NEXORA',
+    description:
+      'Pan-African technology, fintech, AI, and venture summit in Nairobi connecting founders, institutional investors, and enterprise builders.',
+    city: 'Nairobi',
+    country: 'Kenya',
+    startDate: '2026-10-22T08:30:00Z',
+  },
+  {
+    slug: 'lagos-epicurean-wine-pairing-soiree-2026',
+    id: 'evt-lagos-gastronomy-2026',
+    title: 'Lagos Epicurean & Wine Pairing Soirée 2026 | Tickets — NEXORA',
+    description:
+      'Curated luxury culinary showcase and sommelier-led fine wine pairing evening on Victoria Island, Lagos.',
+    city: 'Lagos',
+    country: 'Nigeria',
+    startDate: '2026-11-06T18:00:00Z',
+  },
+  {
+    slug: 'rosebank-contemporary-african-art-vernissage-2026',
+    id: 'evt-joburg-art-biennale-2026',
+    title: 'Rosebank Contemporary African Art Vernissage 2026 — NEXORA',
+    description:
+      'Private gallery preview, sculptural installations, and live curated talks across Johannesburg contemporary art spaces.',
+    city: 'Johannesburg',
+    country: 'South Africa',
+    startDate: '2026-10-16T17:00:00Z',
+  },
+  {
+    slug: 'kirstenbosch-sunset-amapiano-orchestra-2026',
+    id: 'evt-kirstenbosch-amapiano-gala-2026',
+    title: 'Kirstenbosch Sunset Amapiano Orchestra 2026 | Tickets — NEXORA',
+    description:
+      'Symphonic live orchestra fusion with headline Amapiano producers inside Kirstenbosch Botanical Gardens, Cape Town.',
+    city: 'Cape Town',
+    country: 'South Africa',
+    startDate: '2026-12-05T16:30:00Z',
+  },
+];
+
+const STATIC_PUBLIC_SEO_PAGES: SeoPageDescriptor[] = [
+  {
+    path: '/',
+    title: 'NEXORA — Event Commerce Platform',
+    description:
+      'Africa-first, globally scalable event discovery, booking, ticketing, and organizer management platform.',
+    indexable: true,
+    priority: '1.0',
+  },
+  {
+    path: '/terms',
+    title: 'Terms of Service — NEXORA Event Commerce Platform',
+    description:
+      'Review NEXORA platform terms of service, ticketing rules, organizer payout terms, and attendee protections.',
+    indexable: true,
+    priority: '0.5',
+  },
+  {
+    path: '/privacy',
+    title: 'Privacy Policy (POPIA & GDPR) — NEXORA',
+    description:
+      'Learn how NEXORA protects attendee and organizer privacy under POPIA, GDPR, and pan-African data protection standards.',
+    indexable: true,
+    priority: '0.5',
+  },
+  {
+    path: '/security',
+    title: 'Platform Security & Cryptographic Ticketing — NEXORA',
+    description:
+      'Explore NEXORA anti-passback QR verification, double-entry ledger clearing, HMAC token security, and Web3 ticket tokenization.',
+    indexable: true,
+    priority: '0.5',
+  },
+];
+
+const CANONICAL_REDIRECT_MAP: Record<string, string> = {
+  '/marketplace': '/',
+  '/home': '/',
+  '/index.html': '/',
+  '/legal/terms': '/terms',
+  '/legal/privacy': '/privacy',
+  '/legal/security': '/security',
+  '/login': '/auth',
+  '/signup': '/auth',
+  '/signin': '/auth',
+  '/tickets': '/wallet',
+};
+
+function escapeXmlAndHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function resolvePublicBaseUrl(req: Request): string | null {
   const configuredAppUrl = process.env.APP_URL?.trim();
   if (configuredAppUrl && isSafeHttpsUrl(configuredAppUrl)) {
     return configuredAppUrl.replace(/\/+$/, '');
   }
-  const forwardedProto = typeof req.headers['x-forwarded-proto'] === 'string' ? req.headers['x-forwarded-proto'].split(',')[0].trim() : '';
+  const forwardedProto =
+    typeof req.headers['x-forwarded-proto'] === 'string'
+      ? req.headers['x-forwarded-proto'].split(',')[0].trim()
+      : '';
   const proto = forwardedProto === 'https' || req.secure ? 'https' : 'http';
   const rawHost = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
   if (rawHost && /^[a-zA-Z0-9.-]+(:\d+)?$/.test(rawHost)) {
@@ -1656,12 +2636,74 @@ function resolvePublicBaseUrl(req: Request): string | null {
   return null;
 }
 
+// Canonical HTTP 301 Redirect Middleware for legacy paths, aliases, and trailing slashes
+app.use((req: Request, res: Response, next: NextFunction) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return next();
+  }
+  if (req.path.startsWith('/api/') || req.path === '/api') {
+    return next();
+  }
+
+  // Legacy query link redirect: /?event=<slug-or-id> -> 301 /events/<slug> (preserving waitlist claimToken flow)
+  if (req.path === '/' && typeof req.query?.event === 'string' && !req.query?.claimToken) {
+    const rawRef = req.query.event.trim();
+    if (/^[a-zA-Z0-9_-]{1,120}$/.test(rawRef)) {
+      const matched = FLAGSHIP_EVENT_SEO_CATALOG.find(
+        (evt) => evt.id === rawRef || evt.slug === rawRef
+      );
+      const slug = matched ? matched.slug : rawRef;
+      return res.redirect(301, `/events/${encodeURIComponent(slug)}`);
+    }
+  }
+
+  // Strip trailing slashes on non-root semantic paths
+  if (req.path.length > 1 && req.path.endsWith('/') && !/\.[a-zA-Z0-9]+$/.test(req.path)) {
+    return res.redirect(301, req.path.replace(/\/+$/, '') || '/');
+  }
+
+  const lowerPath = req.path.toLowerCase();
+  if (CANONICAL_REDIRECT_MAP[lowerPath]) {
+    return res.redirect(301, CANONICAL_REDIRECT_MAP[lowerPath]);
+  }
+
+  // Legacy singular /event/<slug> -> 301 /events/<slug>
+  const singularEventMatch = req.path.match(/^\/event\/([a-zA-Z0-9_-]{1,120})$/i);
+  if (singularEventMatch) {
+    const ref = singularEventMatch[1];
+    const matched = FLAGSHIP_EVENT_SEO_CATALOG.find((evt) => evt.id === ref || evt.slug === ref);
+    return res.redirect(301, `/events/${encodeURIComponent(matched ? matched.slug : ref)}`);
+  }
+
+  // Event ID path -> canonical event slug redirect (/events/evt-cape-town-vibes-2026 -> /events/cape-town-vibes-festival-2026)
+  const pluralEventMatch = req.path.match(/^\/events\/([a-zA-Z0-9_-]{1,120})$/i);
+  if (pluralEventMatch) {
+    const ref = pluralEventMatch[1];
+    const byId = FLAGSHIP_EVENT_SEO_CATALOG.find((evt) => evt.id === ref);
+    if (byId && byId.slug !== ref) {
+      return res.redirect(301, `/events/${encodeURIComponent(byId.slug)}`);
+    }
+  }
+
+  return next();
+});
+
 app.get('/robots.txt', (req, res) => {
   const baseUrl = resolvePublicBaseUrl(req);
   const lines = [
     'User-agent: *',
     'Allow: /',
+    'Allow: /events/',
+    'Allow: /terms',
+    'Allow: /privacy',
+    'Allow: /security',
     'Disallow: /api/',
+    'Disallow: /admin',
+    'Disallow: /organizer',
+    'Disallow: /scanner',
+    'Disallow: /checkout',
+    'Disallow: /wallet',
+    'Disallow: /auth',
     'Disallow: /supabase_*.sql',
   ];
   if (baseUrl) {
@@ -1672,24 +2714,196 @@ app.get('/robots.txt', (req, res) => {
   return res.status(200).send(`${lines.join('\n')}\n`);
 });
 
-app.get('/sitemap.xml', (req, res) => {
+app.get('/sitemap.xml', async (req, res) => {
   const baseUrl = resolvePublicBaseUrl(req) || 'https://nexora.events';
   const today = new Date().toISOString().split('T')[0];
+
+  const eventEntries = FLAGSHIP_EVENT_SEO_CATALOG.map((evt) => ({
+    loc: `${baseUrl}/events/${encodeURIComponent(evt.slug)}`,
+    priority: '0.9',
+    changefreq: 'daily',
+  }));
+
+  // Optionally append live published events from Supabase REST when configured
+  try {
+    const { url, anonKey } = getActiveSupabaseEnv();
+    if (anonKey && !anonKey.includes('YOUR_SUPABASE') && isSafeHttpsUrl(url)) {
+      const sbRes = await fetch(`${url}/rest/v1/events?select=slug,id,status&limit=50`, {
+        headers: { apikey: anonKey, Authorization: `Bearer ${anonKey}` },
+        signal: AbortSignal.timeout(1500),
+      });
+      if (sbRes.ok) {
+        const rows = (await sbRes.json()) as Array<{ slug?: string; id?: string; status?: string }>;
+        const seen = new Set(eventEntries.map((item) => item.loc));
+        for (const row of rows) {
+          if (row.status === 'cancelled' || row.status === 'draft') continue;
+          const slugCandidate = (row.slug || row.id || '').trim();
+          if (/^[a-zA-Z0-9_-]{1,120}$/.test(slugCandidate)) {
+            const loc = `${baseUrl}/events/${encodeURIComponent(slugCandidate)}`;
+            if (!seen.has(loc)) {
+              seen.add(loc);
+              eventEntries.push({ loc, priority: '0.8', changefreq: 'daily' });
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal: flagship events & static routes remain indexed cleanly
+  }
+
+  const staticEntries = STATIC_PUBLIC_SEO_PAGES.map((page) => ({
+    loc: `${baseUrl}${page.path}`,
+    priority: page.priority,
+    changefreq: page.path === '/' ? 'daily' : 'monthly',
+  }));
+
+  const allUrls = [...staticEntries, ...eventEntries];
   const xml = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
-    '  <url>',
-    `    <loc>${baseUrl}/</loc>`,
-    `    <lastmod>${today}</lastmod>`,
-    '    <changefreq>daily</changefreq>',
-    '    <priority>1.0</priority>',
-    '  </url>',
+    ...allUrls.map((entry) =>
+      [
+        '  <url>',
+        `    <loc>${escapeXmlAndHtmlAttr(entry.loc)}</loc>`,
+        `    <lastmod>${today}</lastmod>`,
+        `    <changefreq>${entry.changefreq}</changefreq>`,
+        `    <priority>${entry.priority}</priority>`,
+        '  </url>',
+      ].join('\n')
+    ),
     '</urlset>',
   ].join('\n');
+
   res.setHeader('Content-Type', 'application/xml; charset=utf-8');
   res.setHeader('Cache-Control', 'public, max-age=3600');
   return res.status(200).send(`${xml}\n`);
 });
+
+function resolveSeoDescriptorForRequest(reqPath: string): {
+  canonicalPath: string;
+  title: string;
+  description: string;
+  indexable: boolean;
+  ogType: string;
+} {
+  const cleanPath = reqPath.length > 1 ? reqPath.replace(/\/+$/, '') : reqPath || '/';
+  const staticMatch = STATIC_PUBLIC_SEO_PAGES.find((p) => p.path === cleanPath);
+  if (staticMatch) {
+    return {
+      canonicalPath: staticMatch.path,
+      title: staticMatch.title,
+      description: staticMatch.description,
+      indexable: staticMatch.indexable,
+      ogType: 'website',
+    };
+  }
+
+  const evtMatch = cleanPath.match(/^\/events\/([^/]+)$/i);
+  if (evtMatch) {
+    const ref = decodeURIComponent(evtMatch[1]);
+    const matchedEvt = FLAGSHIP_EVENT_SEO_CATALOG.find(
+      (evt) => evt.slug === ref || evt.id === ref
+    );
+    if (matchedEvt) {
+      return {
+        canonicalPath: `/events/${encodeURIComponent(matchedEvt.slug)}`,
+        title: matchedEvt.title,
+        description: matchedEvt.description,
+        indexable: true,
+        ogType: 'event',
+      };
+    }
+    return {
+      canonicalPath: `/events/${encodeURIComponent(ref)}`,
+      title: 'Live Event Tickets — NEXORA Event Commerce Platform',
+      description:
+        'Discover and book verified tickets seamlessly with instant QR passes and pan-African payment rails on NEXORA.',
+      indexable: true,
+      ogType: 'event',
+    };
+  }
+
+  const isPrivateWorkspace =
+    cleanPath === '/admin' ||
+    cleanPath === '/organizer' ||
+    cleanPath === '/scanner' ||
+    cleanPath === '/wallet' ||
+    cleanPath === '/auth' ||
+    cleanPath === '/checkout' ||
+    /\/checkout$/i.test(cleanPath);
+
+  return {
+    canonicalPath: isPrivateWorkspace ? cleanPath : '/',
+    title: 'NEXORA — Event Commerce Platform',
+    description:
+      'Africa-first, globally scalable event discovery, booking, ticketing, and organizer management platform.',
+    indexable: !isPrivateWorkspace,
+    ogType: 'website',
+  };
+}
+
+function renderSeoInjectedHtml(templateHtml: string, req: Request): string {
+  const baseUrl = resolvePublicBaseUrl(req) || 'https://nexora.events';
+  const seo = resolveSeoDescriptorForRequest(req.path);
+  const canonicalUrl = escapeXmlAndHtmlAttr(`${baseUrl}${seo.canonicalPath}`);
+  const safeTitle = escapeXmlAndHtmlAttr(seo.title);
+  const safeDesc = escapeXmlAndHtmlAttr(seo.description);
+  const robotsValue = seo.indexable
+    ? 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1'
+    : 'noindex, nofollow';
+
+  return templateHtml
+    .replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`)
+    .replace(
+      /<meta name="description" content="[^"]*"\s*\/?>/i,
+      `<meta name="description" content="${safeDesc}" />`
+    )
+    .replace(
+      /<meta name="robots" content="[^"]*"\s*\/?>/i,
+      `<meta name="robots" content="${robotsValue}" />`
+    )
+    .replace(
+      /<meta name="googlebot" content="[^"]*"\s*\/?>/i,
+      `<meta name="googlebot" content="${robotsValue}" />`
+    )
+    .replace(
+      /<link rel="canonical" id="canonical-link" href="[^"]*"\s*\/?>/i,
+      `<link rel="canonical" id="canonical-link" href="${canonicalUrl}" />`
+    )
+    .replace(
+      /<link rel="alternate" href="[^"]*" hreflang="en"\s*\/?>/i,
+      `<link rel="alternate" href="${canonicalUrl}" hreflang="en" />`
+    )
+    .replace(
+      /<link rel="alternate" href="[^"]*" hreflang="x-default"\s*\/?>/i,
+      `<link rel="alternate" href="${canonicalUrl}" hreflang="x-default" />`
+    )
+    .replace(
+      /<meta property="og:title" content="[^"]*"\s*\/?>/i,
+      `<meta property="og:title" content="${safeTitle}" />`
+    )
+    .replace(
+      /<meta property="og:description" content="[^"]*"\s*\/?>/i,
+      `<meta property="og:description" content="${safeDesc}" />`
+    )
+    .replace(
+      /<meta property="og:type" content="[^"]*"\s*\/?>/i,
+      `<meta property="og:type" content="${seo.ogType}" />`
+    )
+    .replace(
+      /<meta property="og:url" id="og-url-meta" content="[^"]*"\s*\/?>/i,
+      `<meta property="og:url" id="og-url-meta" content="${canonicalUrl}" />`
+    )
+    .replace(
+      /<meta name="twitter:title" content="[^"]*"\s*\/?>/i,
+      `<meta name="twitter:title" content="${safeTitle}" />`
+    )
+    .replace(
+      /<meta name="twitter:description" content="[^"]*"\s*\/?>/i,
+      `<meta name="twitter:description" content="${safeDesc}" />`
+    );
+}
 
 // -------------------------------------------------------------
 // Dev & Production Middleware Setup
@@ -1701,9 +2915,19 @@ if (!isProd) {
   });
   app.use(vite.middlewares);
 } else {
-  app.use(express.static(path.resolve(__dirname, 'dist')));
-  app.get('/{*splat}', (_req, res) => {
-    res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+  const distDir = path.resolve(__dirname, 'dist');
+  const distIndexPath = path.resolve(distDir, 'index.html');
+  const cachedDistHtml = fs.existsSync(distIndexPath)
+    ? fs.readFileSync(distIndexPath, 'utf8')
+    : null;
+
+  app.use(express.static(distDir, { index: false }));
+  app.get('/{*splat}', (req, res) => {
+    if (cachedDistHtml) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.status(200).send(renderSeoInjectedHtml(cachedDistHtml, req));
+    }
+    return res.sendFile(distIndexPath);
   });
 }
 

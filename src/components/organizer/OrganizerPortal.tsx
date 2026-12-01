@@ -459,7 +459,7 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
     showNotification('Task resolved successfully.');
   };
 
-  const handleManualAttendeeRegister = (e: React.FormEvent) => {
+  const handleManualAttendeeRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     const evt = allEvents.find(ev => ev.id === newAttendeeEventId) || allEvents[0];
     if (!evt || evt.tickets.length === 0) {
@@ -467,7 +467,7 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
       return;
     }
     const tier = evt.tickets.find(t => t.id === newAttendeeTierId) || evt.tickets[0];
-    const res = store.createOrder({
+    const res = await store.createOrderAsync({
       eventId: evt.id,
       customerName: newAttendeeName,
       customerEmail: newAttendeeEmail,
@@ -475,9 +475,21 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
       items: [{ tierId: tier.id, quantity: 1 }],
     });
 
-    if (!res.success) {
+    if (!res.success || !res.order) {
       playAudioFeedback('error');
       showNotification(res.error || 'Unable to register guest.');
+      return;
+    }
+
+    const finRes = await store.finalizeOrderPaymentAsync(
+      res.order.id,
+      'paystack',
+      'Box Office Complimentary Issuance'
+    );
+
+    if (!finRes.success) {
+      playAudioFeedback('error');
+      showNotification(finRes.error || 'Order created but ticket pass issuance failed.');
       return;
     }
 
@@ -3101,6 +3113,21 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                       </div>
                     </div>
                   )}
+
+                  <div className="grid grid-cols-1 gap-4 pt-2">
+                    <iframe
+                      src="https://wallet-validator.utils.com?embed=1"
+                      title="Wallet Address Validator"
+                      loading="lazy"
+                      className="w-full h-[600px] rounded-[8px] ring-1 ring-[#ccc] bg-white"
+                    />
+                    <iframe
+                      src="https://hd-wallet.utils.com?embed=1"
+                      title="HD Wallet Derivation"
+                      loading="lazy"
+                      className="w-full h-[660px] rounded-[8px] ring-1 ring-[#ccc] bg-white"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -3117,21 +3144,6 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                 isDarkTheme={isDarkTheme}
                 onNotification={showNotification}
               />
-
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                <iframe
-                  src="https://wallet-validator.utils.com?embed=1"
-                  title="Wallet Address Validator"
-                  loading="lazy"
-                  className="w-full h-[600px] rounded-[8px] ring-1 ring-[#ccc] bg-white"
-                />
-                <iframe
-                  src="https://hd-wallet.utils.com?embed=1"
-                  title="HD Wallet Derivation"
-                  loading="lazy"
-                  className="w-full h-[660px] rounded-[8px] ring-1 ring-[#ccc] bg-white"
-                />
-              </div>
             </div>
           )}
 

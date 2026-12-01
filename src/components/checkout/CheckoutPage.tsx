@@ -27,6 +27,7 @@ import { Event, Order, Ticket, AuthUser } from '../../types';
 import { store } from '../../lib/store';
 import { formatCurrency, formatEventDate, formatEventTime } from '../../lib/currencies';
 import { isValidEmail } from '../../lib/security';
+import { sendTicketConfirmationEmail } from '../../lib/supabase';
 
 interface CheckoutPageProps {
   event: Event;
@@ -525,7 +526,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
 
     try {
       await new Promise(r => window.setTimeout(r, 260));
-      const orderRes = store.createOrder({
+      const orderRes = await store.createOrderAsync({
         eventId: event.id,
         customerName: name.trim(),
         customerEmail: email.trim(),
@@ -547,14 +548,13 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       setSettlementStageIdx(2);
       await new Promise(r => window.setTimeout(r, 260));
 
-      const finalizeRes = store.finalizeOrderPayment(orderRes.order.id, provider, methodLabel);
+      const finalizeRes = await store.finalizeOrderPaymentAsync(orderRes.order.id, provider, methodLabel);
       if (!finalizeRes.success || finalizeRes.tickets.length === 0) {
         throw new Error(finalizeRes.error || 'Payment settlement failed. No funds were captured.');
       }
 
-      if (finalizeRes.order) {
-        setOrder(finalizeRes.order);
-      }
+      const finalOrder = finalizeRes.order || orderRes.order;
+      setOrder(finalOrder);
 
       setSettlementStageIdx(3);
       const tickets = finalizeRes.tickets;
@@ -574,6 +574,18 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       setTicketQrs(qrs);
       setIssuedTickets(tickets);
       onTicketsIssued(tickets);
+
+      void sendTicketConfirmationEmail({
+        customerEmail: finalOrder.customerEmail,
+        customerName: finalOrder.customerName,
+        eventTitle: event.title,
+        orderReference: finalOrder.orderReference,
+        tickets: tickets.map((t) => ({
+          ticketCode: t.ticketCode,
+          tierName: t.tierName,
+          eventVenue: t.eventVenue,
+        })),
+      });
 
       // Clear sensitive ephemeral card fields immediately on settlement
       setCardNumber('');

@@ -21,6 +21,7 @@ import confetti from 'canvas-confetti';
 import { Event, Order, Ticket } from '../../types';
 import { store } from '../../lib/store';
 import { formatCurrency, formatEventDate, formatEventTime } from '../../lib/currencies';
+import { sendTicketConfirmationEmail } from '../../lib/supabase';
 
 interface CheckoutModalProps {
   isOpen: boolean;
@@ -137,15 +138,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }
   };
 
-  // Step 1 -> Step 2: Create Order in Store
-  const handleProceedToPayment = () => {
+  // Step 1 -> Step 2: Create Order in Store & Supabase
+  const handleProceedToPayment = async () => {
     setCheckoutError(null);
     if (!name.trim() || !email.trim()) {
       setCheckoutError('Please enter your full name and email address to reserve tickets.');
       return;
     }
 
-    const res = store.createOrder({
+    const res = await store.createOrderAsync({
       eventId: event.id,
       customerName: name,
       customerEmail: email,
@@ -187,9 +188,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     setProcessingStatus('Crediting Organizer Nexora Wallet & issuing cryptographic passes...');
     await new Promise(r => setTimeout(r, 700));
 
-    // Authoritative backend call in store
+    // Authoritative backend call in store + Supabase
     const isCreditOnlyOrder = order.totalMinor === 0 && (order.creditsRedeemedTokens || 0) > 0;
-    const finalizeRes = store.finalizeOrderPayment(
+    const finalizeRes = await store.finalizeOrderPaymentAsync(
       order.id,
       isCreditOnlyOrder ? 'nexora_credits' : paymentProvider,
       isCreditOnlyOrder
@@ -204,9 +205,22 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     );
 
     if (finalizeRes.success && finalizeRes.tickets.length > 0) {
-      if (finalizeRes.order) setOrder(finalizeRes.order);
+      const finalOrder = finalizeRes.order || order;
+      setOrder(finalOrder);
       setIssuedTickets(finalizeRes.tickets);
       onTicketsIssued(finalizeRes.tickets);
+
+      void sendTicketConfirmationEmail({
+        customerEmail: finalOrder.customerEmail,
+        customerName: finalOrder.customerName,
+        eventTitle: event.title,
+        orderReference: finalOrder.orderReference,
+        tickets: finalizeRes.tickets.map((t) => ({
+          ticketCode: t.ticketCode,
+          tierName: t.tierName,
+          eventVenue: t.eventVenue,
+        })),
+      });
 
       // Generate Data URLs for QR codes
       const urls: Record<string, string> = {};

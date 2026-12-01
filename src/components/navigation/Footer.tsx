@@ -6,6 +6,7 @@ interface FooterProps {
   theme?: 'light' | 'dark';
   onNavigateLegal?: (page: 'terms' | 'privacy' | 'security') => void;
   onNavigatePortal?: (view: 'marketplace' | 'organizer' | 'scanner' | 'admin') => void;
+  onOpenCookiePreferences?: () => void;
   currentUser?: AuthUser | null;
   onOpenWallet?: () => void;
 }
@@ -14,6 +15,7 @@ export const Footer: React.FC<FooterProps> = ({
   theme = 'dark',
   onNavigateLegal,
   onNavigatePortal,
+  onOpenCookiePreferences,
   currentUser,
   onOpenWallet
 }) => {
@@ -174,6 +176,9 @@ export const Footer: React.FC<FooterProps> = ({
                 <div className="flex items-center">
                   <input
                     type="email"
+                    tabIndex={0}
+                    aria-label="Email address for Nexora Dispatch newsletter"
+                    aria-description="Enter your email address to subscribe to festival and summit announcements"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="name@domain.com"
@@ -186,6 +191,9 @@ export const Footer: React.FC<FooterProps> = ({
                   />
                   <button
                     type="submit"
+                    tabIndex={0}
+                    aria-label="Subscribe to Nexora Dispatch"
+                    aria-description="Submits your email address to join the event intelligence newsletter"
                     className={`px-3 py-2 font-bold text-xs rounded-r-lg transition-colors cursor-pointer shrink-0 ${
                       isDark
                         ? 'bg-white text-black hover:bg-neutral-200'
@@ -243,6 +251,20 @@ export const Footer: React.FC<FooterProps> = ({
             >
               Security Architecture
             </button>
+            {onOpenCookiePreferences && (
+              <button
+                type="button"
+                tabIndex={0}
+                aria-label="Manage Cookie Preferences"
+                aria-description="Opens the cookie consent settings dialog to review or update preferred cookies"
+                onClick={onOpenCookiePreferences}
+                className={`cursor-pointer transition-colors ${
+                  isDark ? 'hover:text-white' : 'hover:text-black'
+                }`}
+              >
+                Cookie Preferences
+              </button>
+            )}
           </div>
         </div>
 

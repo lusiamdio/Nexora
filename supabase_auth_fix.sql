@@ -105,6 +105,16 @@ CREATE POLICY "Gate staff can insert check-in records"
     )
   );
 
+DROP POLICY IF EXISTS "Order items insertable with order" ON public.order_items;
+CREATE POLICY "Order items insertable with order"
+  ON public.order_items FOR INSERT
+  WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM public.orders o
+      WHERE o.id = order_id AND (o.customer_id = auth.uid() OR o.customer_id IS NULL)
+    )
+  );
+
 -- 5. Replace handle_new_user() with explicit search_path & strict role whitelist (attendee/organizer only)
 CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS TRIGGER 

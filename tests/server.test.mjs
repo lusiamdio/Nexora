@@ -155,12 +155,13 @@ test('production API protects admin rotation and validates inputs without paymen
   assert.equal((await fetch(`${base}/api/mailerlite/subscribers`)).status, 401);
   assert.equal((await fetch(`${base}/api/mailerlite/groups`)).status, 401);
 
-  // 12. SEO crawlability endpoints serve robots.txt and sitemap.xml with proper Content-Type
+  // 12. SEO crawlability endpoints serve robots.txt, expanded sitemap.xml, 301 redirects & SSR head tags
   const robotsRes = await fetch(`${base}/robots.txt`);
   assert.equal(robotsRes.status, 200);
   assert.ok((robotsRes.headers.get('content-type') || '').includes('text/plain'));
   const robotsBody = await robotsRes.text();
   assert.ok(robotsBody.includes('User-agent: *'));
+  assert.ok(robotsBody.includes('Allow: /events/'));
   assert.ok(robotsBody.includes('Disallow: /api/'));
   assert.ok(robotsBody.includes('Sitemap:'));
 
@@ -169,8 +170,43 @@ test('production API protects admin rotation and validates inputs without paymen
   assert.ok((sitemapRes.headers.get('content-type') || '').includes('application/xml'));
   const sitemapBody = await sitemapRes.text();
   assert.ok(sitemapBody.includes('<urlset'));
+  assert.ok(sitemapBody.includes('/events/cape-town-vibes-festival-2026'));
+  assert.ok(sitemapBody.includes('/terms'));
 
-  // 13. Unknown API route returns 404
+  const legacyEventRedirect = await fetch(`${base}/?event=evt-cape-town-vibes-2026`, { redirect: 'manual' });
+  assert.equal(legacyEventRedirect.status, 301);
+  assert.equal(legacyEventRedirect.headers.get('location'), '/events/cape-town-vibes-festival-2026');
+
+  const singularRedirect = await fetch(`${base}/event/evt-africa-tech-summit-2026`, { redirect: 'manual' });
+  assert.equal(singularRedirect.status, 301);
+  assert.equal(singularRedirect.headers.get('location'), '/events/africa-tech-innovation-summit-nairobi-2026');
+
+  const termsRedirect = await fetch(`${base}/legal/terms`, { redirect: 'manual' });
+  assert.equal(termsRedirect.status, 301);
+  assert.equal(termsRedirect.headers.get('location'), '/terms');
+
+  const eventHtmlRes = await fetch(`${base}/events/cape-town-vibes-festival-2026`);
+  if (eventHtmlRes.status === 200) {
+    const eventHtml = await eventHtmlRes.text();
+    assert.ok(eventHtml.includes('Cape Town Vibes Festival 2026'));
+    assert.ok(eventHtml.includes('/events/cape-town-vibes-festival-2026'));
+  }
+
+  // 13. Quicket endpoints enforce validation, admin auth, and fail closed when unconfigured
+  const quicketStatusRes = await fetch(`${base}/api/quicket/status`);
+  assert.equal(quicketStatusRes.status, 200);
+  assert.equal(quicketStatusRes.headers.get('cache-control'), 'no-store');
+  const quicketStatusJson = await quicketStatusRes.json();
+  assert.equal(typeof quicketStatusJson.configured, 'boolean');
+  assert.equal(quicketStatusJson.baseUrl, 'https://api.quicket.co.za');
+
+  assert.equal((await fetch(`${base}/api/quicket/events/not-numeric`)).status, 400);
+  if (!quicketStatusJson.configured) {
+    assert.equal((await fetch(`${base}/api/quicket/events`)).status, 503);
+  }
+  assert.equal((await fetch(`${base}/api/quicket/events/12345/guests`)).status, 401);
+
+  // 14. Unknown API route returns 404
   assert.equal((await fetch(`${base}/api/unknown`)).status, 404);
 });
 
@@ -184,6 +220,7 @@ test('webhook endpoints verify HMAC signatures cleanly and reject tampered paylo
   const mockAlchemySecret = 'mock-alchemy-webhook-signing-key';
   const mockOpenAiSecretRaw = 'mock-openai-webhook-secret-32bytes!';
   const mockOpenAiSecretEnv = `whsec_${Buffer.from(mockOpenAiSecretRaw, 'utf8').toString('base64')}`;
+  const mockZernioWebhookSecret = 'mock-zernio-webhook-secret-key-base64=';
 
   const child = spawn(process.execPath, ['server.ts'], {
     env: {
@@ -194,6 +231,7 @@ test('webhook endpoints verify HMAC signatures cleanly and reject tampered paylo
       ALCHEMY_WEBHOOK_ID: 'wh_mock_123',
       ALCHEMY_WEBHOOK_SIGNING_KEY: mockAlchemySecret,
       OPENAI_WEBHOOK_SECRET: mockOpenAiSecretEnv,
+      ZERNIO_WEBHOOK_SECRET: mockZernioWebhookSecret,
     },
     stdio: 'ignore',
   });
@@ -270,6 +308,59 @@ test('webhook endpoints verify HMAC signatures cleanly and reject tampered paylo
     body: openAiBody,
   });
   assert.equal(openAiOk.status, 200);
+
+  // Zernio Webhook HMAC-SHA256 valid vs missing/invalid + duplicate delivery ID detection
+  const zernioBody = JSON.stringify({ id: 'zevt_001', event: 'message.received' });
+  const zernioSig = crypto.createHmac('sha256', mockZernioWebhookSecret).update(zernioBody).digest('hex');
+
+  assert.equal(
+    (
+      await fetch(`${base}/api/webhooks/zernio`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: zernioBody,
+      })
+    ).status,
+    401
+  );
+
+  assert.equal(
+    (
+      await fetch(`${base}/api/webhooks/zernio`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-zernio-signature': 'invalid' },
+        body: zernioBody,
+      })
+    ).status,
+    403
+  );
+
+  const zernioOk = await fetch(`${base}/api/webhooks/zernio`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-zernio-signature': zernioSig,
+      'x-zernio-event': 'message.received',
+      'x-zernio-event-id': 'zevt_001',
+    },
+    body: zernioBody,
+  });
+  assert.equal(zernioOk.status, 200);
+  const zernioOkJson = await zernioOk.json();
+  assert.equal(zernioOkJson.received, true);
+  assert.equal(zernioOkJson.duplicate, false);
+
+  const zernioDup = await fetch(`${base}/api/webhooks/zernio`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-zernio-signature': zernioSig,
+      'x-zernio-event': 'message.received',
+      'x-zernio-event-id': 'zevt_001',
+    },
+    body: zernioBody,
+  });
+  assert.equal((await zernioDup.json()).duplicate, true);
 });
 
 test('admin rotate-all-keys rotates session and credit signing secrets and invalidates prior tokens', async (t) => {
@@ -393,4 +484,167 @@ test('admin rotate-all-keys rotates session and credit signing secrets and inval
   );
 });
 
+test('security headers, prototype pollution filtering, and partitioned cookie consent work cleanly', async (t) => {
+  const socket = createServer();
+  await new Promise(resolve => socket.listen(0, '127.0.0.1', resolve));
+  const port = socket.address().port;
+  await new Promise(resolve => socket.close(resolve));
+
+  const child = spawn(process.execPath, ['server.ts'], {
+    env: {
+      ...process.env,
+      NODE_ENV: 'production',
+      PORT: String(port),
+      SUPERADMIN_PASSKEY: superAdminPasskey,
+    },
+    stdio: 'ignore',
+  });
+  t.after(() => child.kill());
+
+  const base = `http://127.0.0.1:${port}`;
+  let ready = false;
+  for (let i = 0; i < 100; i++) {
+    try {
+      if ((await fetch(`${base}/api/health`)).ok) {
+        ready = true;
+        break;
+      }
+    } catch {}
+    await delay(50);
+  }
+  assert.ok(ready, 'privacy/protection test server should start');
+
+  // 1. Security headers on API responses
+  const healthRes = await fetch(`${base}/api/health`);
+  assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(healthRes.headers.get('x-permitted-cross-domain-policies'), 'none');
+  assert.equal(healthRes.headers.get('x-xss-protection'), '0');
+  assert.equal(healthRes.headers.get('x-frame-options'), null);
+  assert.ok((healthRes.headers.get('content-security-policy') || '').includes("default-src 'none'"));
+
+  // 2. Unauthenticated GET returns dynamic runtime cookie catalog
+  const initialCatalogRes = await fetch(`${base}/api/privacy/cookie-consent`);
+  assert.equal(initialCatalogRes.status, 200);
+  const initialCatalogJson = await initialCatalogRes.json();
+  assert.equal(initialCatalogJson.consented, false);
+  assert.ok(Array.isArray(initialCatalogJson.catalog) && initialCatalogJson.catalog.length >= 4);
+  assert.ok(initialCatalogJson.catalog.every((item) => item.id && item.cookieName && item.host));
+
+  // 3. Cookie consent enforces CSRF Origin / X-Requested-With check
+  const forgedConsentRes = await fetch(`${base}/api/privacy/cookie-consent`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ functional: true, analytics: true, marketing: false }),
+  });
+  assert.equal(forgedConsentRes.status, 403);
+
+  // 4. Valid consent with custom selectedCookies stores signed HttpOnly; Secure; SameSite=None; Partitioned cookie
+  const consentRes = await fetch(`${base}/api/privacy/cookie-consent`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-requested-with': 'NexoraWeb',
+    },
+    body: JSON.stringify({
+      necessary: true,
+      functional: true,
+      analytics: false,
+      marketing: false,
+      selectedCookies: {
+        nexora_csrf_guard: true,
+        nexora_consent: false,
+        nexora_currency_theme: true,
+        nexora_perf_telemetry: false,
+      },
+    }),
+  });
+  assert.equal(consentRes.status, 200);
+  const setCookie = consentRes.headers.get('set-cookie') || '';
+  assert.ok(setCookie.includes('nexora_consent='));
+  assert.ok(setCookie.includes('HttpOnly'));
+  assert.ok(setCookie.includes('Secure'));
+  assert.ok(setCookie.includes('SameSite=None'));
+  assert.ok(setCookie.includes('Partitioned'));
+
+  const cookiePair = setCookie.split(';')[0];
+
+  // 5. Server verifies signed consent cookie, preserves per-cookie selections, and rejects tampered cookie
+  const readConsentRes = await fetch(`${base}/api/privacy/cookie-consent`, {
+    headers: { Cookie: cookiePair },
+  });
+  assert.equal(readConsentRes.status, 200);
+  const readConsentJson = await readConsentRes.json();
+  assert.equal(readConsentJson.consented, true);
+  assert.equal(readConsentJson.preferences.necessary, true);
+  assert.equal(readConsentJson.preferences.functional, true);
+  assert.equal(readConsentJson.preferences.analytics, false);
+  assert.equal(readConsentJson.preferences.selectedCookies.nexora_csrf_guard, true);
+  assert.equal(readConsentJson.preferences.selectedCookies.nexora_consent, false);
+  assert.equal(readConsentJson.preferences.selectedCookies.nexora_currency_theme, true);
+  assert.ok(Array.isArray(readConsentJson.catalog) && readConsentJson.catalog.length >= 4);
+
+  const tamperedCookieRes = await fetch(`${base}/api/privacy/cookie-consent`, {
+    headers: { Cookie: `${cookiePair}tampered` },
+  });
+  assert.equal((await tamperedCookieRes.json()).consented, false);
+
+  // 6. Prototype pollution keys in JSON bodies are stripped cleanly
+  const protoRes = await fetch(`${base}/api/tokens/credits/sign`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{"email":"guard@nexora.events","tokensAmount":100,"__proto__":{"polluted":true}}',
+  });
+  assert.equal(protoRes.status, 200);
+  assert.equal(({}).polluted, undefined);
+
+  // 7. DELETE clears the cookie
+  const delRes = await fetch(`${base}/api/privacy/cookie-consent`, {
+    method: 'DELETE',
+    headers: { 'x-requested-with': 'NexoraWeb' },
+  });
+  assert.equal(delRes.status, 200);
+  assert.ok((delRes.headers.get('set-cookie') || '').includes('Max-Age=0'));
+
+  // 8. Zernio email gateway status, admin guards, and dual ticket email validation
+  const zernioStatusRes = await fetch(`${base}/api/zernio/status`);
+  assert.equal(zernioStatusRes.status, 200);
+  const zernioStatusJson = await zernioStatusRes.json();
+  assert.equal(typeof zernioStatusJson.configured, 'boolean');
+  assert.ok(zernioStatusJson.baseUrl.startsWith('https://'));
+
+  assert.equal((await fetch(`${base}/api/zernio/accounts`)).status, 401);
+  assert.equal(
+    (
+      await fetch(`${base}/api/email/send-ticket`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          customerEmail: 'fan@nexora.events',
+          eventTitle: 'Cape Town Vibes 2026',
+          orderReference: 'NX-123456-AB',
+        }),
+      })
+    ).status,
+    403
+  );
+
+  const ticketEmailRes = await fetch(`${base}/api/email/send-ticket`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-requested-with': 'NexoraWeb',
+    },
+    body: JSON.stringify({
+      customerEmail: 'fan@nexora.events',
+      customerName: 'Thabo',
+      eventTitle: 'Cape Town Vibes 2026',
+      orderReference: 'NX-123456-AB',
+      tickets: [{ ticketCode: 'NX-TKT-001', tierName: 'VIP' }],
+    }),
+  });
+  assert.equal(ticketEmailRes.status, 200);
+  const ticketEmailJson = await ticketEmailRes.json();
+  assert.equal(typeof ticketEmailJson.delivered, 'boolean');
+  assert.ok(ticketEmailJson.providersConfigured);
+});
 

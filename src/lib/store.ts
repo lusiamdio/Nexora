@@ -57,6 +57,13 @@ import {
   isSafeHttpsUrl,
 } from './security';
 import { tokenizationService } from './TokenizationService';
+import {
+  createOrderInSupabase,
+  finalizeOrderPaymentInSupabase,
+  fetchOrdersAndTicketsFromSupabase,
+  transferTicketInSupabase,
+  checkInTicketInSupabase,
+} from './supabase';
 
 const STORAGE_KEY_PREFIX = 'nexora_db_v6_';
 
@@ -971,6 +978,10 @@ class NexoraStore {
   private userRole: 'attendee' | 'organizer' | 'scanner' | 'admin' = 'organizer';
   private selectedCurrency = 'ZAR';
   private currentUser: AuthUser | null = null;
+  private pendingOrderSyncs = new Map<
+    string,
+    Promise<{ synced: boolean; supabaseOrderId?: string; error?: string }>
+  >();
 
   constructor() {
     this.init();
@@ -1019,8 +1030,17 @@ class NexoraStore {
       }
     }
 
-    this.orders = loadFromStorage('orders', []);
-    this.tickets = loadFromStorage('tickets', []);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem(STORAGE_KEY_PREFIX + 'orders');
+        localStorage.removeItem(STORAGE_KEY_PREFIX + 'tickets');
+      } catch {
+        // Ignore
+      }
+    }
+
+    this.orders = [];
+    this.tickets = [];
     this.checkIns = loadFromStorage('checkins', []);
     this.ledger = loadFromStorage('ledger', []);
     this.platformUsers = loadFromStorage('platform_users', []);
@@ -1413,7 +1433,10 @@ class NexoraStore {
         )
       : undefined;
 
-    const orderId = generateUniqueId('ord');
+    const orderId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : generateUniqueId('ord');
     const orderReference = generateOrderReference();
 
     const order: Order = {
@@ -1445,9 +1468,61 @@ class NexoraStore {
     };
 
     this.orders.unshift(order);
-    saveToStorage('orders', this.orders);
+
+    const syncPromise = createOrderInSupabase(order, event.slug);
+    this.pendingOrderSyncs.set(order.id, syncPromise);
 
     return { order, success: true };
+  }
+
+  public async createOrderAsync(orderInput: {
+    eventId: string;
+    customerName: string;
+    customerEmail: string;
+    customerPhone: string;
+    items: Array<{ tierId: string; quantity: number }>;
+    promoCode?: string;
+    creditsToRedeemTokens?: number;
+    customAnswers?: Record<string, string>;
+  }): Promise<{ order: Order; success: boolean; supabaseSynced?: boolean; error?: string }> {
+    const res = this.createOrder(orderInput);
+    if (!res.success || !res.order) return res;
+
+    const pending = this.pendingOrderSyncs.get(res.order.id);
+    if (!pending) return { ...res, supabaseSynced: false };
+
+    const syncResult = await pending;
+    if (!syncResult.synced && syncResult.error) {
+      return {
+        order: res.order,
+        success: false,
+        supabaseSynced: false,
+        error: syncResult.error,
+      };
+    }
+
+    return {
+      ...res,
+      supabaseSynced: syncResult.synced,
+    };
+  }
+
+  public async hydrateOrdersAndTicketsFromSupabase(userEmail?: string): Promise<boolean> {
+    const data = await fetchOrdersAndTicketsFromSupabase(userEmail);
+    if (!data) return false;
+
+    const existingOrderIds = new Set(data.orders.map((o) => o.id));
+    this.orders = [
+      ...data.orders,
+      ...this.orders.filter((o) => !existingOrderIds.has(o.id)),
+    ];
+
+    const existingTicketIds = new Set(data.tickets.map((t) => t.id));
+    this.tickets = [
+      ...data.tickets,
+      ...this.tickets.filter((t) => !existingTicketIds.has(t.id)),
+    ];
+    return true;
   }
 
   public finalizeOrderPayment(
@@ -1536,8 +1611,13 @@ class NexoraStore {
         const ticketCode = generateTicketCode(ticketCounter++);
         const token = generateTicketToken();
 
+        const ticketId =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : generateUniqueId('tkt');
+
         const newTicket: Ticket = {
-          id: generateUniqueId('tkt'),
+          id: ticketId,
           ticketCode,
           token,
           orderId: order.id,
@@ -1568,7 +1648,6 @@ class NexoraStore {
         this.tickets.unshift(newTicket);
       }
     }
-    saveToStorage('tickets', this.tickets);
 
     const organizerProceeds = Math.max(0, order.subtotalMinor - order.discountMinor);
     const platformCommission = order.feeMinor;
@@ -1594,7 +1673,6 @@ class NexoraStore {
     }
     order.creditsMintedTokens = cashbackMintedTokens;
     this.orders[orderIndex] = order;
-    saveToStorage('orders', this.orders);
 
     const timestamp = new Date().toISOString();
     const ledgerBatch: LedgerEntry[] = [];
@@ -1681,7 +1759,90 @@ class NexoraStore {
       actor: order.customerName,
     });
 
+    // Synchronize payment & issued passes directly to Supabase when not invoked via finalizeOrderPaymentAsync
+    if (!this.pendingOrderSyncs.has(`__async_${order.id}`)) {
+      const pendingCreate = this.pendingOrderSyncs.get(order.id);
+      void (async () => {
+        if (pendingCreate) await pendingCreate;
+        await finalizeOrderPaymentInSupabase({
+          order,
+          paymentProvider,
+          paymentMethod,
+          eventDate: event.startDate,
+          eventVenue: `${event.venue.name}, ${event.venue.city}`,
+        });
+      })();
+    }
+
     return { success: true, tickets: generatedTickets, order };
+  }
+
+  public async finalizeOrderPaymentAsync(
+    orderId: string,
+    paymentProvider: Order['paymentProvider'],
+    paymentMethod: string
+  ): Promise<{ success: boolean; tickets: Ticket[]; order?: Order; supabaseSynced?: boolean; error?: string }> {
+    const pendingCreate = this.pendingOrderSyncs.get(orderId);
+    if (pendingCreate) {
+      const createSync = await pendingCreate;
+      if (!createSync.synced && createSync.error) {
+        return { success: false, tickets: [], supabaseSynced: false, error: createSync.error };
+      }
+    }
+
+    const lockKey = `__async_${orderId}`;
+    this.pendingOrderSyncs.set(lockKey, Promise.resolve({ synced: true }));
+    const localRes = this.finalizeOrderPayment(orderId, paymentProvider, paymentMethod);
+    this.pendingOrderSyncs.delete(lockKey);
+
+    if (!localRes.success || !localRes.order) {
+      return localRes;
+    }
+
+    const event = this.getEventById(localRes.order.eventId);
+    const dbRes = await finalizeOrderPaymentInSupabase({
+      order: localRes.order,
+      paymentProvider,
+      paymentMethod,
+      eventDate: event?.startDate,
+      eventVenue: event ? `${event.venue.name}, ${event.venue.city}` : undefined,
+    });
+
+    if (!dbRes.synced && dbRes.error) {
+      return {
+        success: false,
+        tickets: [],
+        supabaseSynced: false,
+        error: dbRes.error,
+      };
+    }
+
+    if (dbRes.synced && dbRes.order) {
+      const idx = this.orders.findIndex((o) => o.id === localRes.order!.id);
+      if (idx !== -1) this.orders[idx] = dbRes.order;
+
+      if (dbRes.tickets && dbRes.tickets.length > 0) {
+        const localIds = new Set(localRes.tickets.map((t) => t.id));
+        this.tickets = [
+          ...dbRes.tickets,
+          ...this.tickets.filter((t) => !localIds.has(t.id)),
+        ];
+        return {
+          success: true,
+          order: dbRes.order,
+          tickets: dbRes.tickets,
+          supabaseSynced: true,
+        };
+      }
+      return {
+        success: true,
+        order: dbRes.order,
+        tickets: localRes.tickets,
+        supabaseSynced: true,
+      };
+    }
+
+    return { ...localRes, supabaseSynced: dbRes.synced };
   }
 
   // Tickets
@@ -1700,7 +1861,7 @@ class NexoraStore {
       ticket.attendeeName = name;
       ticket.attendeeEmail = email;
       ticket.attendeePhone = phone;
-      saveToStorage('tickets', this.tickets);
+      void transferTicketInSupabase(ticket);
     }
   }
 
@@ -1809,8 +1970,8 @@ class NexoraStore {
     const ticketIndex = this.tickets.findIndex(t => t.id === ticket.id);
     if (ticketIndex !== -1) {
       this.tickets[ticketIndex] = ticket;
-      saveToStorage('tickets', this.tickets);
     }
+    void checkInTicketInSupabase(ticket.ticketCode, gate, staffName);
     tokenizationService.markAttendanceVerified(ticket.id);
 
     const log: CheckInLog = {
@@ -1912,7 +2073,7 @@ class NexoraStore {
     };
 
     this.tickets[idx] = updated;
-    saveToStorage('tickets', this.tickets);
+    void transferTicketInSupabase(updated);
 
     if (tokenizationService.isTicketTokenized(ticketId)) {
       void tokenizationService.recordAssetTransfer(ticketId, cleanEmail, cleanName);
@@ -2044,7 +2205,6 @@ class NexoraStore {
 
     this.refundRequests[reqIndex] = req;
     saveToStorage('refunds', this.refundRequests);
-    saveToStorage('tickets', this.tickets);
     return { success: true };
   }
 
@@ -3991,8 +4151,6 @@ class NexoraStore {
     this.teamMembers = [];
     this.platformUsers = [];
     this.currentUser = null;
-    saveToStorage('orders', this.orders);
-    saveToStorage('tickets', this.tickets);
     saveToStorage('ledger', this.ledger);
     saveToStorage('webhooks', this.webhookLogs);
     saveToStorage('checkins', this.checkIns);

@@ -2687,14 +2687,16 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
                   </tbody>
                 </table>
               </div>
-            </div>
 
-            <iframe
-              src="https://totp-generator.utils.com?embed=1"
-              title="2FA Code Generator (TOTP)"
-              loading="lazy"
-              className="w-full h-[620px] rounded-[8px] ring-1 ring-[#ccc] bg-white"
-            />
+              <div className="p-4 border-t border-inherit">
+                <iframe
+                  src="https://totp-generator.utils.com?embed=1"
+                  title="2FA Code Generator (TOTP)"
+                  loading="lazy"
+                  className="w-full h-[620px] rounded-[8px] ring-1 ring-[#ccc] bg-white"
+                />
+              </div>
+            </div>
 
           </div>
         )}
@@ -4127,7 +4129,7 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
         {currentSection === 'launch_gates' && (
           <div className="space-y-6">
             
-            <div className={`p-6 rounded-2xl border space-y-2 ${
+            <div className={`p-6 rounded-2xl border space-y-4 ${
               isDark ? 'bg-[#0E121B] border-white/10' : 'bg-white border-black/10 shadow-xs'
             }`}>
               <div className="flex items-center gap-2">
@@ -4137,6 +4139,13 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
               <p className="text-xs opacity-60 font-mono max-w-3xl leading-relaxed">
                 Before ticket sales in any African sovereign nation can be commercially authorized, all statutory compliance, currency settlement, and consumer protection protocols must pass automated checks.
               </p>
+
+              <iframe
+                src="https://geoip.utils.com?embed=1"
+                title="Geo IP Locate"
+                loading="lazy"
+                className="w-full h-[600px] rounded-[8px] ring-1 ring-[#ccc] bg-white"
+              />
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -4244,13 +4253,6 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
                 );
               })}
             </div>
-
-            <iframe
-              src="https://geoip.utils.com?embed=1"
-              title="Geo IP Locate"
-              loading="lazy"
-              className="w-full h-[600px] rounded-[8px] ring-1 ring-[#ccc] bg-white"
-            />
 
           </div>
         )}

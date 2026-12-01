@@ -15,7 +15,9 @@ import {
   Calendar,
   Check,
   Building2,
-  RefreshCw
+  RefreshCw,
+  Sparkles,
+  Copy
 } from 'lucide-react';
 import { AuthUser } from '../../types';
 import { store } from '../../lib/store';
@@ -26,6 +28,8 @@ import {
   sanitizeSelfSignupRole,
   registerLocalCredential,
   verifyLocalCredential,
+  generateStrongPassword,
+  evaluatePasswordStrength,
 } from '../../lib/security';
 import confetti from 'canvas-confetti';
 
@@ -64,6 +68,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
   const [forgotEmailSent, setForgotEmailSent] = useState(false);
+  const [copiedSuggested, setCopiedSuggested] = useState(false);
 
   // Active showcase background image
   const [activeImageIdx, setActiveImageIdx] = useState(0);
@@ -113,21 +118,26 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   };
 
   // Password Strength Calculation
-  const getPasswordStrength = (pwd: string) => {
-    if (!pwd) return { score: 0, label: '', color: 'bg-gray-200' };
-    let score = 0;
-    if (pwd.length >= 8) score += 1;
-    if (/[A-Z]/.test(pwd)) score += 1;
-    if (/[0-9]/.test(pwd)) score += 1;
-    if (/[^A-Za-z0-9]/.test(pwd)) score += 1;
+  const strength = evaluatePasswordStrength(password, email);
 
-    if (score <= 1) return { score: 1, label: 'Weak', color: 'bg-red-500' };
-    if (score === 2) return { score: 2, label: 'Fair', color: 'bg-amber-500' };
-    if (score === 3) return { score: 3, label: 'Good', color: 'bg-blue-500' };
-    return { score: 4, label: 'Strong', color: 'bg-emerald-500' };
+  const handleSuggestPassword = () => {
+    const suggested = generateStrongPassword(16);
+    setPassword(suggested);
+    setShowPassword(true);
+    setErrorMsg(null);
+    setCopiedSuggested(false);
   };
 
-  const strength = getPasswordStrength(password);
+  const handleCopyPassword = async () => {
+    if (!password) return;
+    try {
+      await navigator.clipboard.writeText(password);
+      setCopiedSuggested(true);
+      setTimeout(() => setCopiedSuggested(false), 2000);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
 
   // Email format validation check
   const isEmailValid = (val: string) => isValidEmail(val);
@@ -151,8 +161,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
-    if (!isForgotPassword && !isMagicLink && mode === 'signup' && password.length < 8) {
-      setErrorMsg('Password must be at least 8 characters long.');
+    if (!isForgotPassword && !isMagicLink && mode === 'signup' && !strength.meetsPolicy) {
+      setErrorMsg(
+        strength.issues[0] ||
+          'Password must be at least 8 characters and include a mix of uppercase, lowercase, numbers, or symbols.'
+      );
       return;
     }
 
@@ -615,11 +628,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 {/* Name (Sign up only) */}
                 {mode === 'signup' && !isForgotPassword && (
                   <div>
-                    <label className="block font-bold text-gray-700 mb-1">Full Name</label>
+                    <label htmlFor="modal-auth-name" className="block font-bold text-gray-700 mb-1">Full Name</label>
                     <div className="relative">
                       <User className="w-4 h-4 text-gray-400 absolute left-3.5 top-3" />
                       <input
+                        id="modal-auth-name"
+                        name="name"
                         type="text"
+                        autoComplete="name"
                         value={name}
                         onChange={e => setName(e.target.value)}
                         placeholder="e.g. Tendai Chiwenga"
@@ -631,11 +647,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
                 {/* Email Address */}
                 <div>
-                  <label className="block font-bold text-gray-700 mb-1">Email address</label>
+                  <label htmlFor="modal-auth-email" className="block font-bold text-gray-700 mb-1">Email address</label>
                   <div className="relative">
                     <Mail className="w-4 h-4 text-gray-400 absolute left-3.5 top-3" />
                     <input
+                      id="modal-auth-email"
+                      name="email"
                       type="email"
+                      autoComplete="email"
+                      inputMode="email"
                       value={email}
                       onChange={e => setEmail(e.target.value)}
                       placeholder="name@example.com"
@@ -651,8 +671,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 {/* Password (if not passwordless) */}
                 {!isForgotPassword && !isMagicLink && (
                   <div>
-                    <div className="flex justify-between items-center mb-1">
-                      <label className="font-bold text-gray-700">Password</label>
+                    <div className="flex justify-between items-center mb-1 gap-2">
+                      <label htmlFor="modal-auth-password" className="font-bold text-gray-700">Password</label>
+                      {mode === 'signup' && (
+                        <button
+                          type="button"
+                          onClick={handleSuggestPassword}
+                          className="inline-flex items-center gap-1 text-[11px] text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2 py-0.5 rounded-md font-bold cursor-pointer transition-colors"
+                        >
+                          <Sparkles className="w-3 h-3" />
+                          <span>Suggest strong password</span>
+                        </button>
+                      )}
                       {mode === 'login' && (
                         <button
                           type="button"
@@ -666,16 +696,36 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     <div className="relative">
                       <Lock className="w-4 h-4 text-gray-400 absolute left-3.5 top-3" />
                       <input
+                        id="modal-auth-password"
+                        name="password"
                         type={showPassword ? 'text' : 'password'}
+                        autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
+                        minLength={mode === 'signup' ? 8 : undefined}
                         value={password}
-                        onChange={e => setPassword(e.target.value)}
+                        onChange={e => {
+                          setPassword(e.target.value);
+                          setCopiedSuggested(false);
+                        }}
                         placeholder="••••••••••••"
                         required
-                        className="w-full pl-10 pr-10 py-2.5 bg-gray-50/50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#101522]/10 focus:border-[#101522] transition-all text-xs"
+                        className={`w-full pl-10 py-2.5 bg-gray-50/50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#101522]/10 focus:border-[#101522] transition-all text-xs ${
+                          mode === 'signup' && password ? 'pr-16' : 'pr-10'
+                        }`}
                       />
+                      {mode === 'signup' && password && (
+                        <button
+                          type="button"
+                          onClick={handleCopyPassword}
+                          aria-label="Copy password"
+                          className="p-1 text-gray-400 hover:text-gray-700 absolute right-9 top-2.5 cursor-pointer"
+                        >
+                          {copiedSuggested ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setShowPassword(!showPassword)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
                         className="p-1 text-gray-400 hover:text-gray-600 absolute right-2.5 top-2.5 cursor-pointer"
                       >
                         {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -687,7 +737,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       <div className="mt-2 space-y-1 animate-fade-in">
                         <div className="flex justify-between items-center text-[10px] text-gray-500">
                           <span>Password strength: <strong className="text-gray-700">{strength.label}</strong></span>
-                          <span>Min 8 characters</span>
+                          <span>{strength.meetsPolicy ? 'Meets policy' : strength.issues[0]}</span>
                         </div>
                         <div className="grid grid-cols-4 gap-1.5 h-1">
                           {[1, 2, 3, 4].map((step) => (

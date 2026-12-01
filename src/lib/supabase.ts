@@ -1,4 +1,5 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import type { Order, Ticket } from '../types';
 import { isSafeHttpsUrl, safeJsonParse, sanitizeSelfSignupRole } from './security';
 
 // Retrieve credentials with priority:
@@ -728,4 +729,402 @@ export async function transferCreditTokensInSupabase(params: {
     return null;
   }
 }
+
+// -------------------------------------------------------------
+// Direct Orders & Tickets Persistence (Supabase PostgreSQL)
+// -------------------------------------------------------------
+
+async function resolveSupabaseEventContext(
+  eventId: string,
+  eventSlug?: string,
+  eventTitle?: string
+): Promise<{ supabaseEventId: string; tierIdByName: Map<string, string> } | null> {
+  if (!isSupabaseConfigured()) return null;
+  try {
+    let resolvedEventId: string | null = isValidUuid(eventId) ? eventId.trim() : null;
+
+    if (!resolvedEventId && (eventSlug || eventId)) {
+      const slugCandidate = (eventSlug || eventId).trim();
+      const { data: bySlug } = await supabase
+        .from('events')
+        .select('id')
+        .eq('slug', slugCandidate)
+        .maybeSingle();
+      if (bySlug?.id && isValidUuid(bySlug.id)) {
+        resolvedEventId = bySlug.id;
+      }
+    }
+
+    if (!resolvedEventId && eventTitle) {
+      const { data: byTitle } = await supabase
+        .from('events')
+        .select('id')
+        .eq('title', eventTitle.trim())
+        .maybeSingle();
+      if (byTitle?.id && isValidUuid(byTitle.id)) {
+        resolvedEventId = byTitle.id;
+      }
+    }
+
+    if (!resolvedEventId) return null;
+
+    const { data: tiers } = await supabase
+      .from('ticket_tiers')
+      .select('id, name')
+      .eq('event_id', resolvedEventId);
+
+    const tierIdByName = new Map<string, string>();
+    if (Array.isArray(tiers)) {
+      for (const t of tiers) {
+        if (t?.id && t?.name) {
+          tierIdByName.set(String(t.name).trim().toLowerCase(), String(t.id));
+        }
+      }
+    }
+
+    return { supabaseEventId: resolvedEventId, tierIdByName };
+  } catch {
+    return null;
+  }
+}
+
+function mapSupabaseOrderRow(row: any): Order {
+  const rawItems = Array.isArray(row?.order_items) ? row.order_items : [];
+  return {
+    id: String(row.id),
+    orderReference: String(row.order_reference),
+    customerName: String(row.customer_name || ''),
+    customerEmail: String(row.customer_email || ''),
+    customerPhone: String(row.customer_phone || ''),
+    eventId: String(row.event_id),
+    eventTitle: String(row.event_title || ''),
+    items: rawItems.map((it: any) => ({
+      tierId: String(it.tier_id),
+      tierName: String(it.tier_name),
+      quantity: Number(it.quantity || 1),
+      unitPriceMinor: Number(it.unit_price_minor || 0),
+      totalPriceMinor: Number(it.total_price_minor || 0),
+    })),
+    subtotalMinor: Number(row.subtotal_minor || 0),
+    feeMinor: Number(row.fee_minor || 0),
+    discountMinor: Number(row.discount_minor || 0),
+    taxMinor: Number(row.tax_minor || 0),
+    totalMinor: Number(row.total_minor || 0),
+    currency: String(row.currency || 'ZAR'),
+    paymentStatus: (row.payment_status || 'created') as Order['paymentStatus'],
+    paymentMethod: String(row.payment_method || ''),
+    paymentProvider: (row.payment_provider || 'paystack') as Order['paymentProvider'],
+    transactionReference: String(row.transaction_reference || ''),
+    promoCodeApplied: row.promo_code_applied || undefined,
+    creditsRedeemedTokens: Number(row.credits_redeemed_tokens || 0),
+    creditsRedeemedMinor: Number(row.credits_redeemed_minor || 0),
+    creditsMintedTokens: Number(row.credits_minted_tokens || 0),
+    createdAt: String(row.created_at || new Date().toISOString()),
+    expiresAt: String(row.expires_at || new Date().toISOString()),
+  };
+}
+
+function mapSupabaseTicketRow(row: any, fallbackEvent?: { title?: string; date?: string; venue?: string; tierName?: string }): Ticket {
+  const evt = row?.events;
+  const venueStr = evt
+    ? [evt.venue_name, evt.venue_city].filter(Boolean).join(', ')
+    : fallbackEvent?.venue || 'Venue Confirmed';
+
+  return {
+    id: String(row.id),
+    ticketCode: String(row.ticket_code),
+    token: String(row.token),
+    securityHash: row.security_hash ? String(row.security_hash) : undefined,
+    orderId: String(row.order_id),
+    eventId: String(row.event_id),
+    eventTitle: String(evt?.title || fallbackEvent?.title || 'NEXORA Event'),
+    eventDate: String(evt?.start_date || fallbackEvent?.date || new Date().toISOString()),
+    eventVenue: venueStr,
+    tierId: String(row.tier_id),
+    tierName: String(row.tier_name || row.ticket_tiers?.name || fallbackEvent?.tierName || 'General Admission'),
+    attendeeName: String(row.attendee_name || ''),
+    attendeeEmail: String(row.attendee_email || ''),
+    attendeePhone: String(row.attendee_phone || ''),
+    priceMinor: Number(row.price_minor || 0),
+    currency: String(row.currency || 'ZAR'),
+    status: (row.status || 'valid') as Ticket['status'],
+    checkedInAt: row.checked_in_at ? String(row.checked_in_at) : undefined,
+    checkedInBy: row.checked_in_by ? String(row.checked_in_by) : undefined,
+    gate: row.gate ? String(row.gate) : undefined,
+    qrPayload: String(row.qr_payload || ''),
+    refundReason: row.refund_reason ? String(row.refund_reason) : undefined,
+    customAnswers: row.custom_answers && typeof row.custom_answers === 'object' ? row.custom_answers : undefined,
+  };
+}
+
+/**
+ * Inserts a new order and its line items directly into Supabase `public.orders` and `public.order_items`.
+ */
+export async function createOrderInSupabase(
+  order: Order,
+  eventSlug?: string
+): Promise<{ synced: boolean; supabaseOrderId?: string; error?: string }> {
+  if (!isSupabaseConfigured()) {
+    return { synced: false };
+  }
+
+  try {
+    const session = await supabaseGetSession();
+    if (!session) {
+      return { synced: false };
+    }
+
+    const ctx = await resolveSupabaseEventContext(order.eventId, eventSlug, order.eventTitle);
+    if (!ctx) {
+      return { synced: false };
+    }
+
+    const orderUuid = isValidUuid(order.id) ? order.id : crypto.randomUUID();
+    const resolvedItems = order.items.map((item) => {
+      const tierUuid = isValidUuid(item.tierId)
+        ? item.tierId
+        : ctx.tierIdByName.get(item.tierName.trim().toLowerCase()) || null;
+      return { ...item, supabaseTierId: tierUuid };
+    });
+
+    const { error: orderErr } = await supabase.from('orders').insert([
+      {
+        id: orderUuid,
+        order_reference: order.orderReference,
+        customer_id: session.user.id,
+        customer_name: order.customerName,
+        customer_email: order.customerEmail,
+        customer_phone: order.customerPhone || null,
+        event_id: ctx.supabaseEventId,
+        event_title: order.eventTitle,
+        subtotal_minor: order.subtotalMinor,
+        fee_minor: order.feeMinor,
+        discount_minor: order.discountMinor,
+        tax_minor: order.taxMinor,
+        total_minor: order.totalMinor,
+        currency: order.currency,
+        payment_status: 'created',
+        payment_method: order.paymentMethod || 'pending',
+        payment_provider: order.paymentProvider === 'nexora_credits' ? 'nexora_credits' : 'sandbox',
+        transaction_reference: order.transactionReference,
+        promo_code_applied: order.promoCodeApplied || null,
+        credits_redeemed_tokens: order.creditsRedeemedTokens || 0,
+        credits_redeemed_minor: order.creditsRedeemedMinor || 0,
+        credits_minted_tokens: order.creditsMintedTokens || 0,
+        expires_at: order.expiresAt,
+      },
+    ]);
+
+    if (orderErr) {
+      return { synced: false, error: orderErr.message };
+    }
+
+    const validOrderItems = resolvedItems
+      .filter((it) => Boolean(it.supabaseTierId))
+      .map((it) => ({
+        order_id: orderUuid,
+        tier_id: it.supabaseTierId as string,
+        tier_name: it.tierName,
+        quantity: it.quantity,
+        unit_price_minor: it.unitPriceMinor,
+        total_price_minor: it.totalPriceMinor,
+        currency: order.currency,
+      }));
+
+    if (validOrderItems.length > 0) {
+      const { error: itemsErr } = await supabase.from('order_items').insert(validOrderItems);
+      if (itemsErr) {
+        return { synced: false, supabaseOrderId: orderUuid, error: itemsErr.message };
+      }
+    }
+
+    return { synced: true, supabaseOrderId: orderUuid };
+  } catch (err: any) {
+    return { synced: false, error: err?.message || 'Unable to write order to Supabase.' };
+  }
+}
+
+/**
+ * Settles payment, decrements tier capacity, issues cryptographic tickets,
+ * and records GAAP ledger entries via Supabase `finalize_order_payment` RPC.
+ */
+export async function finalizeOrderPaymentInSupabase(params: {
+  order: Order;
+  paymentProvider: Order['paymentProvider'];
+  paymentMethod: string;
+  eventDate?: string;
+  eventVenue?: string;
+}): Promise<{
+  synced: boolean;
+  order?: Order;
+  tickets?: Ticket[];
+  error?: string;
+}> {
+  if (!isSupabaseConfigured() || !isValidUuid(params.order.id)) {
+    return { synced: false };
+  }
+
+  try {
+    const session = await supabaseGetSession();
+    if (!session) {
+      return { synced: false };
+    }
+
+    const dbProvider =
+      params.paymentProvider === 'sandbox' ? 'paystack' : params.paymentProvider;
+    const paymentRail =
+      params.paymentProvider === 'ozow'
+        ? 'ozow'
+        : params.paymentProvider === 'mpesa'
+          ? 'momo'
+          : params.paymentProvider === 'nexora_credits' || params.order.totalMinor === 0
+            ? 'free'
+            : 'card';
+    const momoChannel =
+      params.paymentProvider === 'mpesa'
+        ? 'M-Pesa'
+        : params.paymentMethod.includes('MTN MoMo')
+          ? 'MTN MoMo'
+          : params.paymentMethod.includes('Airtel Money')
+            ? 'Airtel Money'
+            : null;
+
+    const { data, error } = await supabase.rpc('finalize_order_payment', {
+      p_order_id: params.order.id,
+      p_payment_provider: dbProvider,
+      p_payment_method: params.paymentMethod,
+      p_payment_rail: paymentRail,
+      p_mobile_money_channel: momoChannel,
+    });
+
+    if (error) {
+      return { synced: false, error: error.message };
+    }
+
+    if (data && data.success === false) {
+      return { synced: false, error: data.error || 'Supabase payment finalization declined.' };
+    }
+
+    const mappedOrder = data?.order ? mapSupabaseOrderRow(data.order) : params.order;
+    const rawTickets = Array.isArray(data?.tickets) ? data.tickets : [];
+    const tierNameById = new Map(params.order.items.map((it) => [it.tierId, it.tierName]));
+    const mappedTickets: Ticket[] = rawTickets.map((t: any) =>
+      mapSupabaseTicketRow(t, {
+        title: params.order.eventTitle,
+        date: params.eventDate,
+        venue: params.eventVenue,
+        tierName: tierNameById.get(String(t.tier_id)) || params.order.items[0]?.tierName,
+      })
+    );
+
+    if ((params.order.creditsMintedTokens || 0) > 0) {
+      await supabase
+        .from('orders')
+        .update({ credits_minted_tokens: params.order.creditsMintedTokens })
+        .eq('id', params.order.id);
+    }
+
+    return {
+      synced: true,
+      order: mappedOrder,
+      tickets: mappedTickets,
+    };
+  } catch (err: any) {
+    return { synced: false, error: err?.message || 'Unable to finalize order payment in Supabase.' };
+  }
+}
+
+/**
+ * Loads authenticated user's persisted orders and tickets directly from Supabase.
+ */
+export async function fetchOrdersAndTicketsFromSupabase(_userEmail?: string): Promise<{
+  orders: Order[];
+  tickets: Ticket[];
+} | null> {
+  if (!isSupabaseConfigured()) return null;
+  try {
+    const session = await supabaseGetSession();
+    if (!session) return null;
+
+    const ordersQuery = supabase
+      .from('orders')
+      .select('*, order_items(*)')
+      .order('created_at', { ascending: false });
+
+    const ticketsQuery = supabase
+      .from('tickets')
+      .select('*, events(title, start_date, venue_name, venue_city), ticket_tiers(name)')
+      .order('created_at', { ascending: false });
+
+    const [ordersRes, ticketsRes] = await Promise.all([ordersQuery, ticketsQuery]);
+    if (ordersRes.error && ticketsRes.error) {
+      return null;
+    }
+
+    const orders: Order[] = Array.isArray(ordersRes.data)
+      ? ordersRes.data.map(mapSupabaseOrderRow)
+      : [];
+
+    const tickets: Ticket[] = Array.isArray(ticketsRes.data)
+      ? ticketsRes.data.map((row: any) => mapSupabaseTicketRow(row))
+      : [];
+
+    return { orders, tickets };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Syncs ticket recipient transfer fields directly in Supabase `public.tickets`.
+ */
+export async function transferTicketInSupabase(ticket: Ticket): Promise<boolean> {
+  if (!isSupabaseConfigured() || !isValidUuid(ticket.id)) return false;
+  try {
+    const session = await supabaseGetSession();
+    if (!session) return false;
+    const { error } = await supabase
+      .from('tickets')
+      .update({
+        attendee_name: ticket.attendeeName,
+        attendee_email: ticket.attendeeEmail,
+        token: ticket.token,
+        security_hash: ticket.securityHash,
+        qr_payload: ticket.qrPayload,
+      })
+      .eq('id', ticket.id);
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Dispatches transactional ticket pass confirmation email via Zernio SMTP/Email API
+ * with MailerLite subscriber sync fallback.
+ */
+export async function sendTicketConfirmationEmail(params: {
+  customerEmail: string;
+  customerName: string;
+  eventTitle: string;
+  orderReference: string;
+  tickets: Array<{ ticketCode: string; tierName: string; eventVenue?: string }>;
+  provider?: 'auto' | 'zernio' | 'mailerlite';
+}): Promise<{ delivered: boolean; deliveries?: Array<{ provider: string; ok: boolean; detail?: string }> }> {
+  try {
+    const res = await fetch('/api/email/send-ticket', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'NexoraWeb',
+      },
+      body: JSON.stringify(params),
+    });
+    if (!res.ok) return { delivered: false };
+    return await res.json();
+  } catch {
+    return { delivered: false };
+  }
+}
+
 

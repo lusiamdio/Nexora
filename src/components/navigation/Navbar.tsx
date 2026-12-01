@@ -39,8 +39,12 @@ export const Navbar: React.FC<NavbarProps> = ({
         {/* Left Side: Brand Wordmark (Only NEXORA, no 'Events') */}
         <div className="flex items-center gap-3 shrink-0">
           <button
+            type="button"
+            tabIndex={0}
+            aria-label="NEXORA Home"
+            aria-description="Navigates back to the main NEXORA event discovery marketplace"
             onClick={() => setActiveView('marketplace')}
-            className="flex items-center gap-2 group text-left cursor-pointer focus:outline-none"
+            className="flex items-center gap-2 group text-left cursor-pointer focus:outline-none focus:ring-2 focus:ring-emerald-400/60 rounded-lg px-1"
           >
             <span className={`text-2xl sm:text-3xl font-black tracking-tight flex items-center ${
               isDark ? 'text-white' : 'text-black'
@@ -51,11 +55,16 @@ export const Navbar: React.FC<NavbarProps> = ({
         </div>
 
         {/* Center: Navigation Links (Buyer: only Marketplace & Tickets; Organizer: Marketplace & Organizer; Admin: Super Admin) */}
-        <nav className={`hidden lg:flex items-center gap-8 text-sm font-medium ${
+        <nav aria-label="Primary platform navigation" className={`hidden lg:flex items-center gap-8 text-sm font-medium ${
           isDark ? 'text-white/70' : 'text-black/70'
         }`}>
           {/* Marketplace Discover link */}
           <button
+            type="button"
+            tabIndex={0}
+            aria-current={activeView === 'marketplace' ? 'page' : undefined}
+            aria-label="Discover Marketplace"
+            aria-description="Browse upcoming concerts, festivals, summits, and cultural experiences"
             onClick={() => setActiveView('marketplace')}
             className={`cursor-pointer transition-colors whitespace-nowrap ${
               activeView === 'marketplace' 
@@ -69,6 +78,11 @@ export const Navbar: React.FC<NavbarProps> = ({
           {/* Organizer link: only for organizer and admin */}
           {(currentUser?.role === 'organizer' || currentUser?.role === 'admin') && (
             <button
+              type="button"
+              tabIndex={0}
+              aria-current={activeView === 'organizer' ? 'page' : undefined}
+              aria-label="Organizer Portal"
+              aria-description="Open event management studio, payout ledger, and integrations"
               onClick={() => setActiveView('organizer')}
               className={`cursor-pointer transition-colors whitespace-nowrap ${
                 activeView === 'organizer' 
@@ -83,6 +97,11 @@ export const Navbar: React.FC<NavbarProps> = ({
           {/* Admin link: directly connected to Super Admin */}
           {currentUser?.role === 'admin' && (
             <button
+              type="button"
+              tabIndex={0}
+              aria-current={activeView === 'admin' ? 'page' : undefined}
+              aria-label="Super Admin Platform"
+              aria-description="Open multi-country governance, ledger clearing, and key rotation console"
               onClick={() => setActiveView('admin')}
               className={`cursor-pointer transition-colors whitespace-nowrap flex items-center gap-1.5 ${
                 activeView === 'admin' 
@@ -102,6 +121,8 @@ export const Navbar: React.FC<NavbarProps> = ({
           {/* Theme Toggle Button (Icon only) */}
           {onToggleTheme && (
             <button
+              type="button"
+              tabIndex={0}
               onClick={onToggleTheme}
               className={`flex items-center justify-center p-2 rounded-lg transition-all cursor-pointer shadow-xs ${
                 isDark
@@ -109,7 +130,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                   : 'bg-neutral-100 hover:bg-neutral-200 text-black'
               }`}
               title={`Switch to ${isDark ? 'Light' : 'Dark'} Mode`}
-              aria-label="Toggle Theme"
+              aria-label={`Switch to ${isDark ? 'light' : 'dark'} mode`}
+              aria-description="Toggles between dark and light high-contrast platform color schemes"
             >
               {isDark ? (
                 <Sun className="w-4 h-4 text-amber-300" />
@@ -155,7 +177,11 @@ export const Navbar: React.FC<NavbarProps> = ({
 
               {/* Ticket Wallet Button - Visible to all logged-in roles (Buyer, Organizer, Admin) */}
               <button
+                type="button"
+                tabIndex={0}
                 onClick={onOpenWallet}
+                aria-label={`Open My Tickets (${ticketCount} passes)`}
+                aria-description="Opens your digital ticket wallet with QR admission passes"
                 className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-all cursor-pointer shadow-xs relative ${
                   isDark
                     ? 'bg-[#121214] hover:bg-[#1f1f24] text-white'
@@ -174,8 +200,22 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
 
               {/* Profile Toggle Menu */}
-              <div className="relative">
+              <div
+                className="relative"
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && showUserDropdown) {
+                    e.preventDefault();
+                    setShowUserDropdown(false);
+                  }
+                }}
+              >
                 <button
+                  type="button"
+                  tabIndex={0}
+                  aria-haspopup="menu"
+                  aria-expanded={showUserDropdown}
+                  aria-label={`Account menu for ${currentUser.name}`}
+                  aria-description="Opens profile menu with portal links and sign out"
                   onClick={() => setShowUserDropdown(!showUserDropdown)}
                   className={`flex items-center gap-2 px-2.5 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
                     isDark
@@ -195,7 +235,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </button>
 
                 {showUserDropdown && (
-                  <div className={`absolute top-full right-0 mt-2 w-56 rounded-xl shadow-2xl py-2 z-50 border ${
+                  <div
+                    role="menu"
+                    aria-label="User account actions"
+                    className={`absolute top-full right-0 mt-2 w-56 rounded-xl shadow-2xl py-2 z-50 border ${
                     isDark
                       ? 'bg-[#0E121B] text-white border-white/10'
                       : 'bg-white text-black border-black/10'
@@ -313,8 +356,22 @@ export const Navbar: React.FC<NavbarProps> = ({
           )}
 
           {/* Mobile view dropdown button */}
-          <div className="lg:hidden relative">
+          <div
+            className="lg:hidden relative"
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && showRoleDropdown) {
+                e.preventDefault();
+                setShowRoleDropdown(false);
+              }
+            }}
+          >
             <button
+              type="button"
+              tabIndex={0}
+              aria-haspopup="menu"
+              aria-expanded={showRoleDropdown}
+              aria-label="Toggle mobile navigation menu"
+              aria-description="Opens dropdown links for marketplace, tickets, and portals"
               onClick={() => setShowRoleDropdown(!showRoleDropdown)}
               onBlur={() => setTimeout(() => setShowRoleDropdown(false), 200)}
               className={`p-2 rounded-lg cursor-pointer ${
@@ -327,7 +384,10 @@ export const Navbar: React.FC<NavbarProps> = ({
               <ChevronDown className="w-4 h-4" />
             </button>
             {showRoleDropdown && (
-              <div className={`absolute top-full right-0 mt-2 w-52 rounded-xl shadow-2xl py-2 z-50 border ${
+              <div
+                role="menu"
+                aria-label="Mobile platform navigation"
+                className={`absolute top-full right-0 mt-2 w-52 rounded-xl shadow-2xl py-2 z-50 border ${
                 isDark
                   ? 'bg-[#0E121B] text-white border-white/10'
                   : 'bg-white text-black border-black/10'

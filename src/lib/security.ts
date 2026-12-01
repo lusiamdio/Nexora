@@ -249,6 +249,152 @@ function saveLocalVault(vault: Record<string, LocalCredentialRecord>): void {
   }
 }
 
+const COMMON_WEAK_PASSWORDS = new Set([
+  'password',
+  'password123',
+  '12345678',
+  '123456789',
+  '1234567890',
+  'qwerty123',
+  'letmein123',
+  'admin123',
+  'welcome1',
+  'nexora123',
+  'iloveyou1',
+  'passw0rd',
+]);
+
+function pickUnbiasedChar(alphabet: string): string {
+  const maxValid = Math.floor(256 / alphabet.length) * alphabet.length;
+  while (true) {
+    const [byte] = getRandomBytes(1);
+    if (byte < maxValid) {
+      return alphabet[byte % alphabet.length];
+    }
+  }
+}
+
+/**
+ * Generates a high-entropy CSPRNG password guaranteed to include uppercase,
+ * lowercase, numeric, and symbol characters using unbiased rejection sampling.
+ */
+export function generateStrongPassword(length = 16): string {
+  const targetLen = Math.max(12, Math.min(length, 64));
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '!@#$%^&*-_=+?';
+  const allChars = `${upper}${lower}${digits}${symbols}`;
+
+  const chars: string[] = [
+    pickUnbiasedChar(upper),
+    pickUnbiasedChar(lower),
+    pickUnbiasedChar(digits),
+    pickUnbiasedChar(symbols),
+  ];
+
+  while (chars.length < targetLen) {
+    chars.push(pickUnbiasedChar(allChars));
+  }
+
+  // Cryptographic Fisher-Yates shuffle
+  for (let i = chars.length - 1; i > 0; i--) {
+    const maxValid = Math.floor(256 / (i + 1)) * (i + 1);
+    let randByte = 255;
+    do {
+      [randByte] = getRandomBytes(1);
+    } while (randByte >= maxValid);
+    const j = randByte % (i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+
+  return chars.join('');
+}
+
+export interface PasswordStrengthResult {
+  score: 0 | 1 | 2 | 3 | 4;
+  label: string;
+  color: string;
+  meetsPolicy: boolean;
+  issues: string[];
+}
+
+export function evaluatePasswordStrength(password: string, email?: string): PasswordStrengthResult {
+  if (!password) {
+    return {
+      score: 0,
+      label: '',
+      color: 'bg-gray-200',
+      meetsPolicy: false,
+      issues: ['Password is required.'],
+    };
+  }
+
+  const lower = password.toLowerCase();
+  const issues: string[] = [];
+
+  if (password.length < 8) {
+    issues.push('Use at least 8 characters (12+ recommended).');
+  }
+  const hasUpper = /[A-Z]/.test(password);
+  const hasLower = /[a-z]/.test(password);
+  const hasDigit = /[0-9]/.test(password);
+  const hasSymbol = /[^A-Za-z0-9]/.test(password);
+
+  if (!hasUpper) issues.push('Add an uppercase letter.');
+  if (!hasLower) issues.push('Add a lowercase letter.');
+  if (!hasDigit) issues.push('Add a number.');
+  if (!hasSymbol) issues.push('Add a special symbol.');
+
+  if (COMMON_WEAK_PASSWORDS.has(lower)) {
+    issues.push('Avoid commonly leaked passwords.');
+  }
+
+  const emailLocal = email ? email.trim().toLowerCase().split('@')[0] : '';
+  if (emailLocal && emailLocal.length >= 4 && lower.includes(emailLocal)) {
+    issues.push('Do not include your email address in your password.');
+  }
+
+  let scoreNum = 0;
+  if (password.length >= 8) scoreNum += 1;
+  if (password.length >= 12) scoreNum += 1;
+  if (hasUpper && hasLower) scoreNum += 1;
+  if (hasDigit && hasSymbol) scoreNum += 1;
+
+  const isWeakPattern =
+    COMMON_WEAK_PASSWORDS.has(lower) ||
+    Boolean(emailLocal && emailLocal.length >= 4 && lower.includes(emailLocal));
+
+  if (isWeakPattern) {
+    scoreNum = Math.min(scoreNum, 1);
+  }
+
+  const clampedScore = Math.max(1, Math.min(scoreNum, 4)) as 1 | 2 | 3 | 4;
+  const varietyCount = [hasUpper, hasLower, hasDigit, hasSymbol].filter(Boolean).length;
+  const meetsPolicy =
+    password.length >= 8 &&
+    !isWeakPattern &&
+    (varietyCount >= 3 || (password.length >= 12 && varietyCount >= 2));
+
+  if (clampedScore === 1) {
+    return { score: 1, label: 'Weak', color: 'bg-red-500', meetsPolicy, issues };
+  }
+  if (clampedScore === 2) {
+    return { score: 2, label: 'Fair', color: 'bg-amber-500', meetsPolicy, issues };
+  }
+  if (clampedScore === 3) {
+    return { score: 3, label: 'Good', color: 'bg-blue-500', meetsPolicy, issues };
+  }
+  return { score: 4, label: 'Strong', color: 'bg-emerald-500', meetsPolicy, issues };
+}
+
+// Per-account brute-force protection for offline fallback auth
+const MAX_LOCAL_FAILED_ATTEMPTS = 5;
+const LOCAL_LOCKOUT_MS = 5 * 60 * 1000;
+const localLoginAttemptTracker = new Map<string, { failures: number; lockedUntil: number }>();
+
 export async function registerLocalCredential(params: {
   email: string;
   password: string;
@@ -256,6 +402,14 @@ export async function registerLocalCredential(params: {
   role: 'attendee' | 'organizer';
 }): Promise<{ id: string; email: string; name: string; role: 'attendee' | 'organizer' }> {
   const email = params.email.trim().toLowerCase();
+  const strength = evaluatePasswordStrength(params.password, email);
+  if (!strength.meetsPolicy) {
+    throw new Error(
+      strength.issues[0] ||
+        'Please choose a stronger password (min 8 characters with mixed letters, numbers, or symbols).'
+    );
+  }
+
   const vault = loadLocalVault();
   if (vault[email]) {
     throw new Error('An account with this email already exists.');
@@ -282,15 +436,34 @@ export async function verifyLocalCredential(
   password: string
 ): Promise<{ id: string; email: string; name: string; role: 'attendee' | 'organizer' }> {
   const email = emailInput.trim().toLowerCase();
+  const now = Date.now();
+  const tracker = localLoginAttemptTracker.get(email);
+  if (tracker && tracker.lockedUntil > now) {
+    const remainingSec = Math.ceil((tracker.lockedUntil - now) / 1000);
+    throw new Error(`Too many failed sign-in attempts. Please wait ${remainingSec}s and try again.`);
+  }
+
   const vault = loadLocalVault();
   const record = vault[email];
   if (!record) {
+    const nextFailures = (tracker?.failures || 0) + 1;
+    localLoginAttemptTracker.set(email, {
+      failures: nextFailures,
+      lockedUntil: nextFailures >= MAX_LOCAL_FAILED_ATTEMPTS ? now + LOCAL_LOCKOUT_MS : 0,
+    });
     throw new Error('Invalid login credentials.');
   }
   const computedHash = await deriveSaltedPasswordHash(password, record.saltHex);
   if (!constantTimeStringEqual(computedHash, record.hashHex)) {
+    const nextFailures = (tracker?.failures || 0) + 1;
+    localLoginAttemptTracker.set(email, {
+      failures: nextFailures,
+      lockedUntil: nextFailures >= MAX_LOCAL_FAILED_ATTEMPTS ? now + LOCAL_LOCKOUT_MS : 0,
+    });
     throw new Error('Invalid login credentials.');
   }
+
+  localLoginAttemptTracker.delete(email);
   return {
     id: record.id,
     email: record.email,
@@ -298,3 +471,163 @@ export async function verifyLocalCredential(
     role: sanitizeSelfSignupRole(record.role),
   };
 }
+
+// ============================================================================
+// 6. Cookie Consent Preferences & Privacy Sync
+// ============================================================================
+
+export interface CookieCatalogItem {
+  id: string;
+  cookieName: string;
+  category: 'essential' | 'functional' | 'analytics' | 'marketing';
+  title: string;
+  description: string;
+  host: string;
+  partitioned: boolean;
+  httpOnly: boolean;
+  secure: boolean;
+  activeInRequest: boolean;
+  defaultEnabled: boolean;
+}
+
+export interface CookieConsentPreferences {
+  necessary: boolean;
+  functional: boolean;
+  analytics: boolean;
+  marketing: boolean;
+  selectedCookies: Record<string, boolean>;
+  updatedAt: string;
+  version: string;
+}
+
+const COOKIE_CONSENT_STORAGE_KEY = 'nexora_cookie_consent_v1';
+
+export function getStoredCookieConsent(): CookieConsentPreferences | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = localStorage.getItem(COOKIE_CONSENT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = safeJsonParse<Partial<CookieConsentPreferences> | null>(raw, null);
+    if (!parsed || typeof parsed.functional !== 'boolean' || typeof parsed.analytics !== 'boolean') {
+      return null;
+    }
+    const rawSelected =
+      parsed.selectedCookies && typeof parsed.selectedCookies === 'object'
+        ? parsed.selectedCookies
+        : {};
+    const selectedCookies: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(rawSelected)) {
+      selectedCookies[k] = Boolean(v);
+    }
+    return {
+      necessary: parsed.necessary !== undefined ? Boolean(parsed.necessary) : true,
+      functional: Boolean(parsed.functional),
+      analytics: Boolean(parsed.analytics),
+      marketing: Boolean(parsed.marketing),
+      selectedCookies,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      version: typeof parsed.version === 'string' ? parsed.version : '2026.1',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveCookieConsentLocally(prefs: CookieConsentPreferences): void {
+  try {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem(COOKIE_CONSENT_STORAGE_KEY, JSON.stringify(prefs));
+    }
+  } catch {
+    // Ignore storage quota restrictions
+  }
+}
+
+export async function syncCookieConsentToServer(prefs: {
+  necessary?: boolean;
+  functional: boolean;
+  analytics: boolean;
+  marketing: boolean;
+  selectedCookies?: Record<string, boolean>;
+}): Promise<{ preferences: CookieConsentPreferences; catalog: CookieCatalogItem[] }> {
+  const fullPrefs: CookieConsentPreferences = {
+    necessary: prefs.necessary !== undefined ? Boolean(prefs.necessary) : true,
+    functional: Boolean(prefs.functional),
+    analytics: Boolean(prefs.analytics),
+    marketing: Boolean(prefs.marketing),
+    selectedCookies: prefs.selectedCookies || {},
+    updatedAt: new Date().toISOString(),
+    version: '2026.1',
+  };
+  saveCookieConsentLocally(fullPrefs);
+
+  try {
+    const res = await fetch('/api/privacy/cookie-consent', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'NexoraWeb',
+      },
+      body: JSON.stringify({
+        necessary: fullPrefs.necessary,
+        functional: fullPrefs.functional,
+        analytics: fullPrefs.analytics,
+        marketing: fullPrefs.marketing,
+        selectedCookies: fullPrefs.selectedCookies,
+      }),
+    });
+    if (res.ok) {
+      const data = (await res.json().catch(() => null)) as {
+        preferences?: CookieConsentPreferences;
+        catalog?: CookieCatalogItem[];
+      } | null;
+      if (data?.preferences) {
+        saveCookieConsentLocally(data.preferences);
+        return {
+          preferences: data.preferences,
+          catalog: Array.isArray(data.catalog) ? data.catalog : [],
+        };
+      }
+    }
+  } catch {
+    // Offline fallback already saved locally
+  }
+  return { preferences: fullPrefs, catalog: [] };
+}
+
+export async function fetchServerCookieConsent(): Promise<{
+  consented: boolean;
+  preferences: CookieConsentPreferences | null;
+  catalog: CookieCatalogItem[];
+} | null> {
+  try {
+    const res = await fetch('/api/privacy/cookie-consent', {
+      method: 'GET',
+      credentials: 'include',
+      headers: {
+        'X-Requested-With': 'NexoraWeb',
+      },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => null)) as {
+      consented?: boolean;
+      preferences?: CookieConsentPreferences | null;
+      catalog?: CookieCatalogItem[];
+    } | null;
+    if (!data) return null;
+    if (data.consented && data.preferences) {
+      saveCookieConsentLocally(data.preferences);
+    }
+    return {
+      consented: Boolean(data.consented),
+      preferences: data.preferences || null,
+      catalog: Array.isArray(data.catalog) ? data.catalog : [],
+    };
+  } catch {
+    // Non-fatal
+  }
+  return null;
+}
+
+

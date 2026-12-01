@@ -13,7 +13,9 @@ import {
   Calendar,
   Check,
   Building2,
-  Ticket as TicketIcon
+  Ticket as TicketIcon,
+  Sparkles,
+  Copy
 } from 'lucide-react';
 import { AuthUser } from '../../types';
 import { store } from '../../lib/store';
@@ -24,6 +26,8 @@ import {
   sanitizeSelfSignupRole,
   registerLocalCredential,
   verifyLocalCredential,
+  generateStrongPassword,
+  evaluatePasswordStrength,
 } from '../../lib/security';
 import confetti from 'canvas-confetti';
 
@@ -56,12 +60,34 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [copiedSuggested, setCopiedSuggested] = useState(false);
 
   // Feedback & Loading
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
   const [forgotEmailSent, setForgotEmailSent] = useState(false);
+
+  const passwordStrength = evaluatePasswordStrength(password, email);
+
+  const handleSuggestPassword = () => {
+    const suggested = generateStrongPassword(16);
+    setPassword(suggested);
+    setShowPassword(true);
+    setErrorMsg(null);
+    setCopiedSuggested(false);
+  };
+
+  const handleCopyPassword = async () => {
+    if (!password) return;
+    try {
+      await navigator.clipboard.writeText(password);
+      setCopiedSuggested(true);
+      setTimeout(() => setCopiedSuggested(false), 2000);
+    } catch {
+      // Clipboard API unavailable
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -81,11 +107,15 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       return;
     }
 
-    if (!password.trim() || (mode === 'signup' && password.length < 8)) {
+    if (!password.trim()) {
+      setErrorMsg('Please enter your password.');
+      return;
+    }
+
+    if (mode === 'signup' && !passwordStrength.meetsPolicy) {
       setErrorMsg(
-        mode === 'signup'
-          ? 'Password must be at least 8 characters.'
-          : 'Please enter your password.'
+        passwordStrength.issues[0] ||
+          'Password must be at least 8 characters and include a mix of uppercase, lowercase, numbers, or symbols.'
       );
       return;
     }
@@ -388,9 +418,12 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                 {/* Name field for sign up */}
                 {mode === 'signup' && (
                   <div>
-                    <label className="block text-xs font-mono font-bold mb-1 opacity-70">Full Name</label>
+                    <label htmlFor="auth-name" className="block text-xs font-mono font-bold mb-1 opacity-70">Full Name</label>
                     <input
+                      id="auth-name"
+                      name="name"
                       type="text"
+                      autoComplete="name"
                       required
                       value={name}
                       onChange={e => setName(e.target.value)}
@@ -404,9 +437,13 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
                 {/* Email field */}
                 <div>
-                  <label className="block text-xs font-mono font-bold mb-1 opacity-70">Email Address</label>
+                  <label htmlFor="auth-email" className="block text-xs font-mono font-bold mb-1 opacity-70">Email Address</label>
                   <input
+                    id="auth-email"
+                    name="email"
                     type="email"
+                    autoComplete="email"
+                    inputMode="email"
                     required
                     value={email}
                     onChange={e => setEmail(e.target.value)}
@@ -419,37 +456,104 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
                 {/* Password field */}
                 <div>
-                  <div className="flex justify-between items-center mb-1">
-                    <label className="text-xs font-mono font-bold opacity-70">Password</label>
-                    {mode === 'login' && (
-                      <button
-                        type="button"
-                        onClick={() => setIsForgotPassword(true)}
-                        className="text-[11px] font-mono opacity-70 hover:opacity-100 underline cursor-pointer"
-                      >
-                        Forgot?
-                      </button>
-                    )}
+                  <div className="flex justify-between items-center mb-1 gap-2">
+                    <label htmlFor="auth-password" className="text-xs font-mono font-bold opacity-70">Password</label>
+                    <div className="flex items-center gap-3">
+                      {mode === 'signup' && (
+                        <button
+                          type="button"
+                          onClick={handleSuggestPassword}
+                          className={`inline-flex items-center gap-1.5 text-[11px] font-mono font-semibold px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                            isDark
+                              ? 'bg-white/10 hover:bg-white/20 text-emerald-300'
+                              : 'bg-black/5 hover:bg-black/10 text-emerald-700'
+                          }`}
+                        >
+                          <Sparkles className="w-3 h-3" />
+                          <span>Suggest strong password</span>
+                        </button>
+                      )}
+                      {mode === 'login' && (
+                        <button
+                          type="button"
+                          onClick={() => setIsForgotPassword(true)}
+                          className="text-[11px] font-mono opacity-70 hover:opacity-100 underline cursor-pointer"
+                        >
+                          Forgot?
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div className="relative">
                     <input
+                      id="auth-password"
+                      name="password"
                       type={showPassword ? 'text' : 'password'}
+                      autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
+                      minLength={mode === 'signup' ? 8 : undefined}
                       required
                       value={password}
-                      onChange={e => setPassword(e.target.value)}
+                      onChange={e => {
+                        setPassword(e.target.value);
+                        setCopiedSuggested(false);
+                      }}
                       placeholder="••••••••••••"
-                      className={`w-full px-4 py-3 rounded-xl text-sm focus:outline-none pr-10 ${
-                        isDark ? 'bg-black text-white' : 'bg-white text-black'
-                      }`}
+                      className={`w-full px-4 py-3 rounded-xl text-sm focus:outline-none ${
+                        mode === 'signup' && password ? 'pr-20' : 'pr-10'
+                      } ${isDark ? 'bg-black text-white' : 'bg-white text-black'}`}
                     />
+                    {mode === 'signup' && password && (
+                      <button
+                        type="button"
+                        onClick={handleCopyPassword}
+                        aria-label="Copy password"
+                        title={copiedSuggested ? 'Copied' : 'Copy password'}
+                        className="absolute right-10 top-1/2 -translate-y-1/2 opacity-60 hover:opacity-100 cursor-pointer p-1"
+                      >
+                        {copiedSuggested ? (
+                          <Check className="w-4 h-4 text-emerald-400" />
+                        ) : (
+                          <Copy className="w-4 h-4" />
+                        )}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setShowPassword(!showPassword)}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 opacity-50 hover:opacity-100 cursor-pointer"
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 opacity-50 hover:opacity-100 cursor-pointer p-1"
                     >
                       {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
                   </div>
+
+                  {/* Live Password Strength Meter during Sign Up */}
+                  {mode === 'signup' && password && (
+                    <div className="mt-2.5 space-y-1.5">
+                      <div className="flex justify-between items-center text-[11px] font-mono">
+                        <span className="opacity-70">
+                          Strength: <strong className={passwordStrength.score >= 3 ? 'text-emerald-400' : 'text-amber-400'}>{passwordStrength.label}</strong>
+                        </span>
+                        <span className="opacity-60">
+                          {passwordStrength.meetsPolicy ? 'Meets security standard' : passwordStrength.issues[0]}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1.5 h-1">
+                        {[1, 2, 3, 4].map((step) => (
+                          <div
+                            key={step}
+                            className={`h-1 rounded-full transition-all ${
+                              step <= passwordStrength.score
+                                ? passwordStrength.color
+                                : isDark
+                                ? 'bg-white/10'
+                                : 'bg-black/10'
+                            }`}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Success / Error message */}
@@ -548,27 +652,6 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
           </div>
 
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <iframe
-            src="https://password-strength.utils.com?embed=1"
-            title="Password Strength Checker"
-            loading="lazy"
-            className="w-full h-[560px] rounded-[8px] ring-1 ring-[#ccc] bg-white"
-          />
-          <iframe
-            src="https://breach-checker.utils.com?embed=1"
-            title="Data Breach Checker"
-            loading="lazy"
-            className="w-full h-[520px] rounded-[8px] ring-1 ring-[#ccc] bg-white"
-          />
-          <iframe
-            src="https://password-generator.utils.com?embed=1"
-            title="Secure Password Generator"
-            loading="lazy"
-            className="w-full h-[620px] rounded-[8px] ring-1 ring-[#ccc] bg-white"
-          />
         </div>
 
       </div>

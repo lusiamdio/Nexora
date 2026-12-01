@@ -1351,6 +1351,12 @@ CREATE POLICY "Order items readable with order"
     EXISTS (SELECT 1 FROM public.orders o WHERE o.id = order_id AND (o.customer_id = auth.uid() OR public.is_admin()))
   );
 
+CREATE POLICY "Order items insertable with order"
+  ON public.order_items FOR INSERT
+  WITH CHECK (
+    EXISTS (SELECT 1 FROM public.orders o WHERE o.id = order_id AND (o.customer_id = auth.uid() OR o.customer_id IS NULL))
+  );
+
 -- ----------------------------------------------------------------------------
 -- RLS: TICKETS
 -- ----------------------------------------------------------------------------

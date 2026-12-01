@@ -95,6 +95,9 @@ export const Hero: React.FC<HeroProps> = ({
           >
             <input
               type="text"
+              tabIndex={0}
+              aria-label="Search festival, artist, venue, or conference"
+              aria-description="Type keywords and press Enter or select Find Events to filter experiences"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search festival, artist, venue, conference..."
@@ -112,6 +115,9 @@ export const Hero: React.FC<HeroProps> = ({
             }`}
           >
             <select
+              tabIndex={0}
+              aria-label="Filter events by city"
+              aria-description="Choose an African hub city or All Cities"
               value={selectedCity}
               onChange={(e) => setSelectedCity(e.target.value)}
               className={`w-full bg-transparent text-xs focus:outline-none cursor-pointer ${
@@ -128,6 +134,10 @@ export const Hero: React.FC<HeroProps> = ({
 
           {/* Search CTA Button (High Contrast 80/20) */}
           <button
+            type="button"
+            tabIndex={0}
+            aria-label="Find Events"
+            aria-description="Scrolls to matching events in the marketplace catalog"
             onClick={onQuickSearch}
             className={`w-full sm:w-auto px-8 py-3.5 font-bold text-xs tracking-wide rounded-xl transition-all cursor-pointer flex items-center justify-center whitespace-nowrap shrink-0 shadow-lg interactive-text ${
               isDark
@@ -149,6 +159,10 @@ export const Hero: React.FC<HeroProps> = ({
           {['Amapiano Festivals', 'Tech Summits', 'Food & Wine', 'Art Exhibitions'].map((tag) => (
             <button
               key={tag}
+              type="button"
+              tabIndex={0}
+              aria-label={`Search trending category: ${tag}`}
+              aria-description={`Filters events matching ${tag}`}
               onClick={() => {
                 setSearchQuery(tag.split(' ')[0]);
                 onQuickSearch();

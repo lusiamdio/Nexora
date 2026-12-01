@@ -53,8 +53,19 @@ export const EventCard: React.FC<EventCardProps> = ({
   return (
     <>
       <div
+        role="button"
+        tabIndex={0}
+        aria-label={`${event.title} in ${event.venue.city}, ${formatEventDate(event.startDate)}`}
+        aria-description={`Opens ticket details and venue map for ${event.title}`}
         onClick={() => onSelect(event)}
-        className={`group rounded-2xl border overflow-hidden transition-all duration-200 cursor-pointer flex flex-col justify-between shadow-xs ${
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onSelect(event);
+          }
+        }}
+        className={`group rounded-2xl border overflow-hidden transition-all duration-200 cursor-pointer flex flex-col justify-between shadow-xs focus:outline-none focus:ring-2 focus:ring-emerald-400/70 ${
           isDark
             ? 'bg-[#0A0A0C] border-white/15 text-white hover:border-white/50 hover:bg-[#111114]'
             : 'bg-white border-black/15 text-black hover:border-black/50 hover:shadow-md'
@@ -76,7 +87,12 @@ export const EventCard: React.FC<EventCardProps> = ({
             {/* Floating Actions */}
             <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5 z-10">
               <button
+                type="button"
+                tabIndex={0}
                 onClick={handleShare}
+                onKeyDown={(e) => e.stopPropagation()}
+                aria-label={copied ? `Copied link for ${event.title}` : `Share ${event.title}`}
+                aria-description="Copies direct event link to clipboard"
                 className={`p-1.5 rounded-full backdrop-blur-md transition-colors cursor-pointer shadow-sm ${
                   isDark ? 'bg-black/70 hover:bg-black text-white' : 'bg-white/80 hover:bg-white text-black'
                 }`}
@@ -85,7 +101,13 @@ export const EventCard: React.FC<EventCardProps> = ({
                 {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Share2 className="w-3.5 h-3.5" />}
               </button>
               <button
+                type="button"
+                tabIndex={0}
                 onClick={handleFavorite}
+                onKeyDown={(e) => e.stopPropagation()}
+                aria-pressed={isFavorite}
+                aria-label={isFavorite ? `Remove ${event.title} from favorites` : `Save ${event.title} to favorites`}
+                aria-description="Bookmarks this event in your session"
                 className={`p-1.5 rounded-full backdrop-blur-md transition-colors cursor-pointer shadow-sm ${
                   isDark ? 'bg-black/70 hover:bg-black' : 'bg-white/80 hover:bg-white'
                 }`}
