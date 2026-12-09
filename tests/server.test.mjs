@@ -137,9 +137,15 @@ test('production API protects admin rotation and validates inputs without paymen
     );
   }
 
-  // 10. Alchemy and OpenAI webhooks fail closed when secrets are unset or headers missing
+  // 10. Alchemy, OpenAI, and EFT webhooks fail closed when secrets are unset or headers missing
   assert.equal((await post('/api/webhooks/alchemy', {}, { event: 'test' })).status, 503);
   assert.equal((await post('/api/webhooks/openai', {}, { event: 'test' })).status, 503);
+  assert.equal((await post('/api/webhooks/eft', {}, { event: 'transfers#state-change' })).status, 503);
+
+  const eftSqlRes = await fetch(`${base}/api/supabase/eft-t4-settlement-migration`);
+  assert.equal(eftSqlRes.status, 200);
+  const eftSqlText = await eftSqlRes.text();
+  assert.ok(eftSqlText.includes('add_business_days'));
 
   // 11. MailerLite endpoints enforce validation, admin auth, and fail closed when unconfigured
   const mlStatusRes = await fetch(`${base}/api/mailerlite/status`);
@@ -192,19 +198,67 @@ test('production API protects admin rotation and validates inputs without paymen
     assert.ok(eventHtml.includes('/events/cape-town-vibes-festival-2026'));
   }
 
-  // 13. Quicket endpoints enforce validation, admin auth, and fail closed when unconfigured
+  // 13. Quicket endpoints enforce validation, usertoken auth guards, and fail closed when unconfigured
   const quicketStatusRes = await fetch(`${base}/api/quicket/status`);
   assert.equal(quicketStatusRes.status, 200);
   assert.equal(quicketStatusRes.headers.get('cache-control'), 'no-store');
   const quicketStatusJson = await quicketStatusRes.json();
   assert.equal(typeof quicketStatusJson.configured, 'boolean');
+  assert.equal(typeof quicketStatusJson.userTokenConfigured, 'boolean');
+  assert.equal(typeof quicketStatusJson.ready, 'boolean');
   assert.equal(quicketStatusJson.baseUrl, 'https://api.quicket.co.za');
 
   assert.equal((await fetch(`${base}/api/quicket/events/not-numeric`)).status, 400);
   if (!quicketStatusJson.configured) {
     assert.equal((await fetch(`${base}/api/quicket/events`)).status, 503);
   }
+
+  // Private usertoken routes reject unauthenticated (401) and forged JWTs (403)
+  assert.equal((await fetch(`${base}/api/quicket/me`)).status, 401);
+  assert.equal((await fetch(`${base}/api/quicket/my-events`)).status, 401);
   assert.equal((await fetch(`${base}/api/quicket/events/12345/guests`)).status, 401);
+  assert.equal((await fetch(`${base}/api/quicket/events/12345/orders`)).status, 401);
+  assert.equal((await post('/api/quicket/events/12345/checkin', {}, { ticketId: 'TK1' })).status, 401);
+  assert.equal((await post('/api/quicket/events/12345/discountcodes', {}, { code: 'VIP20', discountPercentage: 20 })).status, 401);
+
+  assert.equal(
+    (await fetch(`${base}/api/quicket/me`, { headers: { Authorization: 'Bearer forged.jwt' } })).status,
+    403
+  );
+  assert.equal(
+    (await fetch(`${base}/api/quicket/my-events`, { headers: { Authorization: 'Bearer forged.jwt' } })).status,
+    403
+  );
+
+  // Authenticated input validation & fail-closed checks
+  assert.equal(
+    (await fetch(`${base}/api/quicket/events/not-numeric/orders`, { headers: { 'X-Admin-Token': authJson.token } })).status,
+    400
+  );
+  assert.equal(
+    (await post('/api/quicket/events/12345/checkin', { 'X-Admin-Token': authJson.token }, {})).status,
+    400
+  );
+  assert.equal(
+    (
+      await post(
+        '/api/quicket/events/12345/discountcodes',
+        { 'X-Admin-Token': authJson.token },
+        { code: '!', discountPercentage: 20 }
+      )
+    ).status,
+    400
+  );
+  if (!quicketStatusJson.ready) {
+    assert.equal(
+      (await fetch(`${base}/api/quicket/me`, { headers: { 'X-Admin-Token': authJson.token } })).status,
+      503
+    );
+    assert.equal(
+      (await fetch(`${base}/api/quicket/my-events`, { headers: { 'X-Admin-Token': authJson.token } })).status,
+      503
+    );
+  }
 
   // 14. Unknown API route returns 404
   assert.equal((await fetch(`${base}/api/unknown`)).status, 404);
@@ -647,4 +701,406 @@ test('security headers, prototype pollution filtering, and partitioned cookie co
   assert.equal(typeof ticketEmailJson.delivered, 'boolean');
   assert.ok(ticketEmailJson.providersConfigured);
 });
+
+test('payment gateway endpoints support only Stripe & M-Pesa and enforce validation, HMAC signatures, and payout auth', async (t) => {
+  const crypto = await import('node:crypto');
+  const socket = createServer();
+  await new Promise(resolve => socket.listen(0, '127.0.0.1', resolve));
+  const port = socket.address().port;
+  await new Promise(resolve => socket.close(resolve));
+
+  const mockStripeWebhookSecret = 'whsec_mock_stripe_secret_54321';
+  const mockEftWebhookSecret = 'mock_eft_webhook_secret_98765';
+
+  const childEnv = {
+    ...process.env,
+    NODE_ENV: 'production',
+    PORT: String(port),
+    SUPERADMIN_PASSKEY: superAdminPasskey,
+    STRIPE_WEBHOOK_SECRET: mockStripeWebhookSecret,
+    EFT_WEBHOOK_SECRET: mockEftWebhookSecret,
+  };
+  delete childEnv.STRIPE_SECRET_KEY;
+  delete childEnv.WISE_API_TOKEN;
+  delete childEnv.WISE_PROFILE_ID;
+  delete childEnv.MPESA_CONSUMER_KEY;
+  delete childEnv.MPESA_CONSUMER_SECRET;
+  delete childEnv.MPESA_SHORTCODE;
+  delete childEnv.MPESA_PASSKEY;
+  delete childEnv.MPESA_B2C_INITIATOR_NAME;
+  delete childEnv.MPESA_B2C_SECURITY_CREDENTIAL;
+
+  const child = spawn(process.execPath, ['server.ts'], {
+    env: childEnv,
+    stdio: 'ignore',
+  });
+  t.after(() => child.kill());
+
+  const base = `http://127.0.0.1:${port}`;
+  let ready = false;
+  for (let i = 0; i < 100; i++) {
+    try {
+      if ((await fetch(`${base}/api/health`)).ok) {
+        ready = true;
+        break;
+      }
+    } catch {}
+    await delay(50);
+  }
+  assert.ok(ready, 'payment test server should start');
+
+  const post = (path, headers, payload) =>
+    fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(payload),
+    });
+
+  // 1. Gateway status accurately reflects Stripe & M-Pesa capabilities without leaking secrets
+  const statusRes = await fetch(`${base}/api/payments/status`);
+  assert.equal(statusRes.status, 200);
+  assert.equal(statusRes.headers.get('cache-control'), 'no-store');
+  const statusJson = await statusRes.json();
+  assert.deepEqual(Object.keys(statusJson.providers).sort(), ['mpesa', 'stripe_card']);
+  assert.equal(statusJson.providers.stripe_card, false);
+  assert.equal(statusJson.providers.mpesa, false);
+  assert.equal(statusJson.webhooks.stripe_card, true);
+  assert.equal(statusJson.webhooks.mpesa, false);
+  assert.equal(statusJson.payouts.enabled, false);
+
+  // 2. Removed legacy gateways are rejected with 400 and validation + SSRF checks apply to Stripe & M-Pesa
+  for (const legacyProvider of ['paystack', 'flutterwave', 'ozow', 'paypal', 'invalid']) {
+    assert.equal((await post('/api/payments/initialize', {}, { provider: legacyProvider })).status, 400);
+  }
+
+  assert.equal(
+    (
+      await post('/api/payments/initialize', {}, {
+        provider: 'stripe_card',
+        orderReference: 'NX-999999-AB',
+        email: 'fan@nexora.events',
+        amountMinor: 0,
+        currency: 'ZAR',
+      })
+    ).status,
+    400
+  );
+  assert.equal(
+    (
+      await post('/api/payments/initialize', {}, {
+        provider: 'stripe_card',
+        orderReference: 'NX-999999-AB',
+        email: 'fan@nexora.events',
+        amountMinor: 15000,
+        currency: 'ZAR',
+        callbackUrl: 'http://127.0.0.1/callback',
+      })
+    ).status,
+    400
+  );
+
+  const stripeUnconfiguredRes = await post('/api/payments/initialize', {}, {
+    provider: 'stripe_card',
+    orderReference: 'NX-999999-AC',
+    email: 'fan@nexora.events',
+    amountMinor: 15000,
+    currency: 'USD',
+  });
+  assert.equal(stripeUnconfiguredRes.status, 503);
+  assert.equal((await stripeUnconfiguredRes.json()).code, 'PSP_NOT_CONFIGURED');
+
+  const mpesaUnconfiguredRes = await post('/api/payments/initialize', {}, {
+    provider: 'mpesa',
+    orderReference: 'NX-999999-AD',
+    email: 'fan@nexora.events',
+    amountMinor: 150000,
+    currency: 'KES',
+    phone: '+254712345678',
+  });
+  assert.equal(mpesaUnconfiguredRes.status, 503);
+  assert.equal((await mpesaUnconfiguredRes.json()).code, 'PSP_NOT_CONFIGURED');
+
+  // 3. Removed legacy webhook routes are unavailable (404)
+  for (const legacyWebhook of ['/api/webhooks/paystack', '/api/webhooks/flutterwave', '/api/webhooks/ozow']) {
+    assert.equal((await post(legacyWebhook, {}, { event: 'charge.success' })).status, 404);
+  }
+
+  // 4. Stripe webhook timestamped HMAC-SHA256 verification + duplicate replay protection
+  const stripeTs = String(Math.floor(Date.now() / 1000));
+  const stripePayload = JSON.stringify({
+    id: 'evt_stripe_01',
+    type: 'checkout.session.completed',
+    data: { object: { id: 'cs_test_123', client_reference_id: 'NX-STR-01', payment_intent: 'pi_123' } },
+  });
+  const stripeSig = crypto
+    .createHmac('sha256', mockStripeWebhookSecret)
+    .update(`${stripeTs}.${stripePayload}`)
+    .digest('hex');
+
+  assert.equal(
+    (
+      await fetch(`${base}/api/webhooks/stripe`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: stripePayload,
+      })
+    ).status,
+    401
+  );
+  assert.equal(
+    (
+      await fetch(`${base}/api/webhooks/stripe`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'stripe-signature': `t=${stripeTs},v1=deadbeef` },
+        body: stripePayload,
+      })
+    ).status,
+    403
+  );
+  const stripeOk = await fetch(`${base}/api/webhooks/stripe`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'stripe-signature': `t=${stripeTs},v1=${stripeSig}` },
+    body: stripePayload,
+  });
+  assert.equal(stripeOk.status, 200);
+  const stripeOkJson = await stripeOk.json();
+  assert.equal(stripeOkJson.received, true);
+  assert.equal(stripeOkJson.duplicate, false);
+
+  const stripeDup = await fetch(`${base}/api/webhooks/stripe`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'stripe-signature': `t=${stripeTs},v1=${stripeSig}` },
+    body: stripePayload,
+  });
+  assert.equal(stripeDup.status, 200);
+  assert.equal((await stripeDup.json()).duplicate, true);
+
+  // 5. M-Pesa callback payload validation and unknown CheckoutRequestID guard
+  assert.equal((await post('/api/webhooks/mpesa', {}, { Body: {} })).status, 400);
+  assert.equal(
+    (await post('/api/webhooks/mpesa', {}, { Body: { stkCallback: { CheckoutRequestID: 'ws_CO_unknown', ResultCode: 0 } } })).status,
+    403
+  );
+
+  // 6. Organizer payout disbursement requires authentication, validates fields, and fails closed without Stripe/M-Pesa B2C secrets
+  assert.equal(
+    (
+      await post('/api/payouts/disburse', {}, {
+        organizerId: 'org-test-1',
+        amountMinor: 50000,
+        currency: 'USD',
+        bankName: 'Stripe Connect',
+        accountNumber: 'acct_1234567890',
+        accountHolder: 'Nexora Organizer',
+      })
+    ).status,
+    401
+  );
+
+  assert.equal(
+    (
+      await post('/api/payouts/disburse', { Authorization: 'Bearer forged.jwt.token' }, {
+        organizerId: 'org-test-1',
+        amountMinor: 50000,
+        currency: 'USD',
+        bankName: 'Stripe Connect',
+        accountNumber: 'acct_1234567890',
+        accountHolder: 'Nexora Organizer',
+      })
+    ).status,
+    403
+  );
+
+  const adminAuthRes = await post('/api/admin/verify-passkey', {}, { passkey: superAdminPasskey });
+  const adminToken = (await adminAuthRes.json()).token;
+
+  assert.equal(
+    (
+      await post('/api/payouts/disburse', { 'X-Admin-Token': adminToken }, {
+        organizerId: 'org-test-1',
+        amountMinor: 50000,
+        currency: 'USD',
+        bankName: 'Stripe Connect',
+        accountNumber: '12',
+        accountHolder: 'Nexora Organizer',
+      })
+    ).status,
+    400
+  );
+
+  const usdPayoutRes = await post('/api/payouts/disburse', { 'X-Admin-Token': adminToken }, {
+    organizerId: 'org-test-1',
+    amountMinor: 50000,
+    currency: 'USD',
+    bankName: 'Stripe Connect',
+    accountNumber: 'acct_1234567890',
+    accountHolder: 'Nexora Organizer',
+  });
+  assert.equal(usdPayoutRes.status, 503);
+  assert.equal((await usdPayoutRes.json()).code, 'PAYOUT_PSP_NOT_CONFIGURED');
+
+  // 7. Real-Time EFT Directory, Server Bank Verification, T+4 Hold Enforcement, Sweep & Signed Webhook
+  const eftBanksRes = await fetch(`${base}/api/eft/banks?country=ZA`);
+  assert.equal(eftBanksRes.status, 200);
+  const eftBanksJson = await eftBanksRes.json();
+  assert.ok(Array.isArray(eftBanksJson.banks) && eftBanksJson.banks.length > 0);
+  assert.equal(eftBanksJson.eft.settlementBusinessDays, 4);
+
+  // Reject bad US ABA routing and bad SEPA IBAN checksum
+  assert.equal(
+    (
+      await post('/api/eft/verify-account', {}, {
+        bankName: 'Chase Bank',
+        accountHolder: 'Nexora US LLC',
+        accountNumber: '123456789',
+        confirmAccountNumber: '123456789',
+        branchCode: '021000022',
+        country: 'US',
+        currency: 'USD',
+      })
+    ).status,
+    400
+  );
+  assert.equal(
+    (
+      await post('/api/eft/verify-account', {}, {
+        bankName: 'Deutsche Bank',
+        accountHolder: 'Nexora EU GmbH',
+        accountNumber: 'DE00370400440532013000',
+        confirmAccountNumber: 'DE00370400440532013000',
+        country: 'EU',
+        currency: 'EUR',
+      })
+    ).status,
+    400
+  );
+
+  // Accept valid South African BankservAfrica EFT & valid German SEPA IBAN Mod-97
+  const zaVerifyRes = await post('/api/eft/verify-account', {}, {
+    bankName: 'First National Bank (FNB)',
+    accountHolder: 'Nexora Events Pty Ltd',
+    accountNumber: '62819402819',
+    confirmAccountNumber: '62819402819',
+    branchCode: '250655',
+    swiftCode: 'FIRNZAJJ',
+    country: 'ZA',
+    currency: 'ZAR',
+  });
+  assert.equal(zaVerifyRes.status, 200);
+  const zaVerifyJson = await zaVerifyRes.json();
+  assert.equal(zaVerifyJson.verified, true);
+  assert.equal(zaVerifyJson.normalizedBranchCode, '250655');
+
+  const euVerifyRes = await post('/api/eft/verify-account', {}, {
+    bankName: 'Commerzbank',
+    accountHolder: 'Nexora EU GmbH',
+    accountNumber: 'DE89370400440532013000',
+    confirmAccountNumber: 'DE89370400440532013000',
+    swiftCode: 'COBADEFFXXX',
+    country: 'EU',
+    currency: 'EUR',
+  });
+  assert.equal(euVerifyRes.status, 200);
+  assert.equal((await euVerifyRes.json()).verified, true);
+
+  // T+4 Settlement status & sweep auth checks
+  const eftStatusRes = await fetch(`${base}/api/eft/settlements/status`);
+  assert.equal(eftStatusRes.status, 200);
+  const eftStatusJson = await eftStatusRes.json();
+  assert.equal(eftStatusJson.settlementBusinessDays, 4);
+
+  assert.equal((await post('/api/eft/settlements/sweep', {}, { organizerId: 'org-test-1' })).status, 401);
+  assert.equal(
+    (await post('/api/eft/settlements/sweep', { Authorization: 'Bearer forged.jwt' }, { organizerId: 'org-test-1' })).status,
+    403
+  );
+  const sweepOk = await post('/api/eft/settlements/sweep', { 'X-Admin-Token': adminToken }, { organizerId: 'org-test-1' });
+  assert.equal(sweepOk.status, 200);
+  assert.equal((await sweepOk.json()).settlementBusinessDays, 4);
+
+  // Enforce 4-business-day hold when event ended only 24h ago; allow through to gateway when ended 10 days ago (> 4 bd)
+  const oneDayAgoIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const tenDaysAgoIso = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
+
+  const holdRes = await post('/api/payouts/disburse', { 'X-Admin-Token': adminToken }, {
+    organizerId: 'org-test-1',
+    amountMinor: 50000,
+    currency: 'ZAR',
+    bankName: 'First National Bank (FNB)',
+    accountNumber: '62819402819',
+    accountHolder: 'Nexora Events Pty Ltd',
+    branchCode: '250655',
+    country: 'ZA',
+    eventEndDates: [oneDayAgoIso],
+  });
+  assert.equal(holdRes.status, 409);
+  assert.equal((await holdRes.json()).code, 'EFT_T4_HOLD_ACTIVE');
+
+  const clearedRes = await post('/api/payouts/disburse', { 'X-Admin-Token': adminToken }, {
+    organizerId: 'org-test-1',
+    amountMinor: 50000,
+    currency: 'ZAR',
+    bankName: 'First National Bank (FNB)',
+    accountNumber: '62819402819',
+    accountHolder: 'Nexora Events Pty Ltd',
+    branchCode: '250655',
+    country: 'ZA',
+    eventEndDates: [tenDaysAgoIso],
+  });
+  assert.equal(clearedRes.status, 503);
+  assert.equal((await clearedRes.json()).code, 'PAYOUT_PSP_NOT_CONFIGURED');
+
+  // EFT Webhook HMAC-SHA256 verification & replay detection
+  const eftWebhookBody = JSON.stringify({
+    deliveryId: 'eft_evt_001',
+    transferReference: 'wise_tr_12345',
+    event_type: 'transfers#state-change',
+    status: 'outgoing_payment_sent',
+  });
+  const eftSig = crypto
+    .createHmac('sha256', mockEftWebhookSecret)
+    .update(eftWebhookBody)
+    .digest('hex');
+
+  assert.equal(
+    (
+      await fetch(`${base}/api/webhooks/eft`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: eftWebhookBody,
+      })
+    ).status,
+    401
+  );
+  assert.equal(
+    (
+      await fetch(`${base}/api/webhooks/eft`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-eft-signature': 'deadbeef' },
+        body: eftWebhookBody,
+      })
+    ).status,
+    403
+  );
+  const eftOk = await fetch(`${base}/api/webhooks/eft`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-eft-signature': eftSig },
+    body: eftWebhookBody,
+  });
+  assert.equal(eftOk.status, 200);
+  const eftOkJson = await eftOk.json();
+  assert.equal(eftOkJson.received, true);
+  assert.equal(eftOkJson.duplicate, false);
+  assert.equal(eftOkJson.status, 'completed');
+
+  const eftDup = await fetch(`${base}/api/webhooks/eft`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-eft-signature': eftSig },
+    body: eftWebhookBody,
+  });
+  assert.equal(eftDup.status, 200);
+  assert.equal((await eftDup.json()).duplicate, true);
+});
+
+
 

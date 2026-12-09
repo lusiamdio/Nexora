@@ -259,8 +259,8 @@ const MARKETPLACE_FAQS = [
     a: 'The Guest Ticket Scanner engine features robust edge-caching. Gate attendants download the encrypted attendee manifest before doors open. Scans continue optical verification offline using cryptographic tokens, preventing ticket duplication.',
   },
   {
-    q: 'Which African payment methods are natively supported?',
-    a: 'Attendees can pay using M-Pesa (Kenya & East Africa), Ozow Instant EFT (South Africa), Paystack / Flutterwave cards (Nigeria, Ghana, Kenya), Airtel Money, MTN Mobile Money, Apple Pay, Google Pay, and international Visa & Mastercard.',
+    q: 'Which payment methods are natively supported?',
+    a: 'Attendees can pay using M-Pesa (Kenya & East Africa STK Push) or Stripe (international Visa, Mastercard, AMEX, Apple Pay, and Google Pay).',
   },
   {
     q: 'Can we configure tiered ticket releases and strict venue capacity caps?',

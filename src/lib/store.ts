@@ -31,6 +31,7 @@ import {
   CreditTokenTransaction,
   CreditTokenVoucher
 } from '../types';
+import { getEventEftSettlementInfo } from './eftSettlement';
 
 import heroFestivalImg from '../assets/images/hero_afro_festival_1791591623547.jpg';
 import techSummitImg from '../assets/images/event_tech_summit_1791591635169.jpg';
@@ -709,15 +710,15 @@ const INITIAL_LAUNCH_GATES: CountryLaunchGate[] = [
 
 const INITIAL_THIRD_PARTY_INTEGRATIONS: ThirdPartyIntegration[] = [
   {
-    id: 'paystack',
-    name: 'Paystack Payment Rails',
+    id: 'stripe',
+    name: 'Stripe Global Card Payments',
     category: 'payment',
     categoryLabel: 'Payment Gateway',
     iconName: 'credit-card',
-    description: 'Accept credit/debit cards, bank transfers, Apple Pay & USSD in Nigeria, Ghana, Kenya, and South Africa with instant settlement.',
+    description: 'International card checkout supporting Visa, Mastercard, AMEX, Apple Pay & Google Pay with 3D-Secure verification and Connect payouts.',
     status: 'disconnected',
-    badge: 'Pan-African Verified',
-    docsUrl: 'https://paystack.com/docs',
+    badge: 'Global Primary',
+    docsUrl: 'https://stripe.com/docs',
     config: { mode: 'sandbox', autoSync: false },
   },
   {
@@ -726,58 +727,10 @@ const INITIAL_THIRD_PARTY_INTEGRATIONS: ThirdPartyIntegration[] = [
     category: 'payment',
     categoryLabel: 'Mobile Money',
     iconName: 'smartphone',
-    description: 'Direct STK push prompt for mobile money checkout across Kenya and Tanzania with instant phone-number authorization.',
+    description: 'Direct STK Push prompt for M-Pesa checkout and B2C settlement with instant handset PIN authorization.',
     status: 'disconnected',
     badge: 'Direct Carrier Billing',
     docsUrl: 'https://developer.safaricom.co.ke',
-    config: { mode: 'sandbox', autoSync: false },
-  },
-  {
-    id: 'ozow',
-    name: 'Ozow Instant EFT',
-    category: 'payment',
-    categoryLabel: 'Open Banking',
-    iconName: 'zap',
-    description: 'Zero-chargeback real-time bank clearance across Capitec, FNB, Standard Bank, Absa, and Nedbank in South Africa.',
-    status: 'disconnected',
-    badge: 'Instant Bank Clearance',
-    docsUrl: 'https://ozow.com',
-    config: { mode: 'sandbox', autoSync: false },
-  },
-  {
-    id: 'stripe',
-    name: 'Stripe Global Card Payments',
-    category: 'payment',
-    categoryLabel: 'Payment Gateway',
-    iconName: 'credit-card',
-    description: 'International card checkout supporting Visa, Mastercard, AMEX in USD, EUR, and GBP for global diaspora festival attendees.',
-    status: 'disconnected',
-    badge: 'Global Diaspora',
-    docsUrl: 'https://stripe.com/docs',
-    config: { mode: 'sandbox', autoSync: false },
-  },
-  {
-    id: 'flutterwave',
-    name: 'Flutterwave Enterprise',
-    category: 'payment',
-    categoryLabel: 'Payment Gateway',
-    iconName: 'globe',
-    description: 'Pan-African collection network connecting cards, Barter, mobile money wallets, and local bank transfers across 34 countries.',
-    status: 'disconnected',
-    badge: 'Pan-African Multi-Territory',
-    docsUrl: 'https://developer.flutterwave.com',
-    config: { mode: 'sandbox', autoSync: false },
-  },
-  {
-    id: 'paypal',
-    name: 'PayPal Commerce Platform',
-    category: 'payment',
-    categoryLabel: 'Digital Wallet',
-    iconName: 'credit-card',
-    description: 'Global digital wallet checkout supporting PayPal balances and Pay in 4 installment options for international ticket purchasers.',
-    status: 'disconnected',
-    badge: 'Global Wallet',
-    docsUrl: 'https://developer.paypal.com',
     config: { mode: 'sandbox', autoSync: false },
   },
   {
@@ -2371,29 +2324,37 @@ class NexoraStore {
   }
 
   public isEventCompleted(event?: Event | null): boolean {
-    if (!event) return false;
-    if (event.status === 'cancelled' || event.status === 'draft') return false;
-    if (event.status === 'ended') return true;
-    const referenceDate = event.endDate || event.startDate;
-    const endMs = Date.parse(referenceDate);
-    return !Number.isNaN(endMs) && endMs <= Date.now();
+    return getEventEftSettlementInfo(event).isEnded;
+  }
+
+  public isEventClearedForEft(event?: Event | null): boolean {
+    return getEventEftSettlementInfo(event).isClearedForEft;
   }
 
   public getOrganizerWithdrawalEligibility(organizerId: string): {
     hasConfirmedBank: boolean;
     hasPassedEvent: boolean;
+    hasClearedEvent: boolean;
     hasUnlockedFunds: boolean;
     canWithdraw: boolean;
     lockedReason: string | null;
     availablePayoutMinor: number;
     escrowLockedMinor: number;
+    clearingT4Minor: number;
+    upcomingEscrowMinor: number;
     walletBalanceMinor: number;
     completedFundedEventsCount: number;
+    clearingEventsCount: number;
     upcomingFundedEventsCount: number;
     nextUnlockEvent: {
       eventId: string;
       eventTitle: string;
       endDate: string;
+      unlockAtIso: string | null;
+      unlockDateFormatted: string;
+      countdownLabel: string;
+      businessDaysRemaining: number;
+      isEnded: boolean;
       netWalletMinor: number;
       currency: string;
     } | null;
@@ -2403,56 +2364,65 @@ class NexoraStore {
     const orgEvents = this.events.filter(
       e => e.organizer.id === organizerId && e.status !== 'cancelled' && e.status !== 'draft'
     );
-    const completedHoldings = balance.eventHoldings.filter(h => h.isCompleted);
+    const clearedHoldings = balance.eventHoldings.filter(h => h.isClearedForEft);
+    const clearingHoldings = balance.eventHoldings.filter(h => h.isCompleted && !h.isClearedForEft && h.status !== 'cancelled');
     const lockedHoldings = balance.eventHoldings
-      .filter(h => !h.isCompleted && h.status !== 'cancelled')
-      .sort((a, b) => Date.parse(a.endDate || '') - Date.parse(b.endDate || ''));
+      .filter(h => !h.isClearedForEft && h.status !== 'cancelled')
+      .sort((a, b) => Date.parse(a.unlockAtIso || a.endDate || '') - Date.parse(b.unlockAtIso || b.endDate || ''));
 
     const hasPassedEvent =
-      completedHoldings.length > 0 || orgEvents.some(e => this.isEventCompleted(e));
+      clearedHoldings.length > 0 ||
+      clearingHoldings.length > 0 ||
+      orgEvents.some(e => this.isEventCompleted(e));
+    const hasClearedEvent =
+      clearedHoldings.length > 0 || orgEvents.some(e => this.isEventClearedForEft(e));
     const hasUnlockedFunds = balance.availablePayoutMinor > 0;
     const nextLocked = lockedHoldings[0] || null;
-    const canWithdraw = hasConfirmedBank && hasPassedEvent && hasUnlockedFunds;
+    const canWithdraw = hasConfirmedBank && hasClearedEvent && hasUnlockedFunds;
 
     let lockedReason: string | null = null;
     if (!hasConfirmedBank) {
-      lockedReason = 'Add and confirm your bank account details in Bank Details before withdrawing funds.';
-    } else if (!hasPassedEvent) {
-      if (nextLocked) {
-        const formatted = nextLocked.endDate
-          ? new Date(nextLocked.endDate).toLocaleDateString('en-ZA', {
-              day: 'numeric',
-              month: 'short',
-              year: 'numeric',
-            })
-          : 'completion';
-        lockedReason = `Locked until "${nextLocked.eventTitle}" ends on ${formatted}.`;
+      lockedReason = 'Add and confirm your EFT settlement bank account details before receiving funds.';
+    } else if (!hasClearedEvent) {
+      if (nextLocked && nextLocked.isCompleted) {
+        lockedReason = `"${nextLocked.eventTitle}" has ended. Funds clear via EFT on ${nextLocked.unlockDateFormatted} (${nextLocked.countdownLabel} — 4 business days post-event).`;
+      } else if (nextLocked) {
+        lockedReason = `Proceeds release via EFT 4 business days after "${nextLocked.eventTitle}" ends (${nextLocked.unlockDateFormatted}).`;
       } else {
-        lockedReason = 'Withdrawals unlock automatically after your event date has passed.';
+        lockedReason = 'Funds unlock for EFT settlement 4 business days after each event ends.';
       }
     } else if (!hasUnlockedFunds) {
       lockedReason =
         balance.escrowLockedMinor > 0 && nextLocked
-          ? `Upcoming event funds remain held until "${nextLocked.eventTitle}" concludes.`
-          : 'No unlocked post-event funds available to withdraw yet.';
+          ? `"${nextLocked.eventTitle}" proceeds clear on ${nextLocked.unlockDateFormatted} (4 business days after event completion).`
+          : 'No T+4 cleared post-event funds available for EFT payout yet.';
     }
 
     return {
       hasConfirmedBank,
       hasPassedEvent,
+      hasClearedEvent,
       hasUnlockedFunds,
       canWithdraw,
       lockedReason,
       availablePayoutMinor: balance.availablePayoutMinor,
       escrowLockedMinor: balance.escrowLockedMinor,
+      clearingT4Minor: balance.clearingT4Minor,
+      upcomingEscrowMinor: balance.upcomingEscrowMinor,
       walletBalanceMinor: balance.walletBalanceMinor,
-      completedFundedEventsCount: completedHoldings.length,
+      completedFundedEventsCount: clearedHoldings.length,
+      clearingEventsCount: clearingHoldings.length,
       upcomingFundedEventsCount: lockedHoldings.length,
       nextUnlockEvent: nextLocked
         ? {
             eventId: nextLocked.eventId,
             eventTitle: nextLocked.eventTitle,
             endDate: nextLocked.endDate,
+            unlockAtIso: nextLocked.unlockAtIso,
+            unlockDateFormatted: nextLocked.unlockDateFormatted,
+            countdownLabel: nextLocked.countdownLabel,
+            businessDaysRemaining: nextLocked.businessDaysRemaining,
+            isEnded: nextLocked.isCompleted,
             netWalletMinor: nextLocked.netWalletMinor,
             currency: nextLocked.currency,
           }
@@ -2501,15 +2471,21 @@ class NexoraStore {
     }
 
     let unlockedGrossMinor = 0;
-    let escrowLockedMinor = 0;
+    let clearingT4Minor = 0;
+    let upcomingEscrowMinor = 0;
     const eventHoldings: Array<{
       eventId: string;
       eventTitle: string;
       endDate: string;
+      unlockAtIso: string | null;
+      unlockDateFormatted: string;
+      countdownLabel: string;
+      businessDaysRemaining: number;
       currency: string;
       status: Event['status'];
       netWalletMinor: number;
       isCompleted: boolean;
+      isClearedForEft: boolean;
       unlockLabel: string;
     }> = [];
 
@@ -2518,39 +2494,34 @@ class NexoraStore {
       if (netWalletMinor <= 0) continue;
 
       const evt = eventId !== '__unassigned__' ? this.getEventById(eventId) : undefined;
-      const completed = this.isEventCompleted(evt);
+      const eftInfo = getEventEftSettlementInfo(evt);
 
-      if (completed) {
+      if (eftInfo.isClearedForEft) {
         unlockedGrossMinor += netWalletMinor;
+      } else if (eftInfo.isEnded) {
+        clearingT4Minor += netWalletMinor;
       } else {
-        escrowLockedMinor += netWalletMinor;
+        upcomingEscrowMinor += netWalletMinor;
       }
-
-      const formattedEnd = evt?.endDate
-        ? new Date(evt.endDate).toLocaleDateString('en-ZA', {
-            day: 'numeric',
-            month: 'short',
-            year: 'numeric',
-          })
-        : 'TBD';
 
       eventHoldings.push({
         eventId,
         eventTitle: evt?.title || 'Event Settlement',
         endDate: evt?.endDate || '',
+        unlockAtIso: eftInfo.unlockAtIso,
+        unlockDateFormatted: eftInfo.unlockDateFormatted,
+        countdownLabel: eftInfo.countdownLabel,
+        businessDaysRemaining: eftInfo.businessDaysRemaining,
         currency: evt?.currency || totals.currency,
         status: evt?.status || 'published',
         netWalletMinor,
-        isCompleted: completed,
-        unlockLabel:
-          evt?.status === 'cancelled'
-            ? 'Cancelled — Held for Refunds'
-            : completed
-              ? 'Event Completed · Unlocked'
-              : `Locked until ${formattedEnd}`,
+        isCompleted: eftInfo.isEnded,
+        isClearedForEft: eftInfo.isClearedForEft,
+        unlockLabel: eftInfo.statusLabel,
       });
     }
 
+    const escrowLockedMinor = clearingT4Minor + upcomingEscrowMinor;
     const walletBalanceMinor = Math.max(0, grossMinor - refundsReversedMinor - payoutsCompletedMinor);
     const availablePayoutMinor = Math.min(
       walletBalanceMinor,
@@ -2564,6 +2535,8 @@ class NexoraStore {
       refundsReversedMinor,
       walletBalanceMinor,
       escrowLockedMinor,
+      clearingT4Minor,
+      upcomingEscrowMinor,
       availablePayoutMinor,
       eventHoldings,
     };
@@ -2574,19 +2547,38 @@ class NexoraStore {
     return this.payouts.filter(p => p.organizerId === organizerId);
   }
 
+  public syncRemoteWalletData(
+    organizerId: string,
+    remotePayouts: PayoutRequest[],
+    remoteLedger: LedgerEntry[]
+  ): void {
+    if (Array.isArray(remotePayouts) && remotePayouts.length > 0) {
+      const otherPayouts = this.payouts.filter(p => p.organizerId !== organizerId);
+      const merged = [...remotePayouts, ...otherPayouts];
+      this.payouts = merged;
+      saveToStorage('payouts', this.payouts);
+    }
+    if (Array.isArray(remoteLedger) && remoteLedger.length > 0) {
+      const otherLedger = this.ledger.filter(l => l.organizerId !== organizerId);
+      const mergedLedger = [...remoteLedger, ...otherLedger];
+      this.ledger = mergedLedger;
+      saveToStorage('ledger', this.ledger);
+    }
+  }
+
   public requestPayout(organizerId: string, amountMinor: number, currency = 'ZAR'): PayoutRequest {
     const balance = this.getOrganizerBalance(organizerId);
     if (!Number.isInteger(amountMinor) || amountMinor <= 0) {
-      throw new Error('Withdrawal amount must be greater than zero.');
+      throw new Error('EFT withdrawal amount must be greater than zero.');
     }
     if (balance.availablePayoutMinor <= 0) {
       throw new Error(
-        'Withdrawals are locked until your event ends. All ticket proceeds remain safely held in your Nexora Wallet.'
+        'EFT payouts unlock 4 business days after your event ends. All ticket proceeds remain safely held in your Nexora Wallet.'
       );
     }
     if (amountMinor > balance.availablePayoutMinor) {
       throw new Error(
-        'Requested withdrawal exceeds your unlocked post-event Nexora Wallet balance.'
+        'Requested withdrawal exceeds your T+4 business-day cleared Nexora Wallet balance.'
       );
     }
 
@@ -2595,21 +2587,25 @@ class NexoraStore {
     const accountNumber = organizer?.bankDetails?.accountNumber?.trim();
     if (!bankName || !accountNumber || !this.hasConfirmedBankDetails(organizerId)) {
       throw new Error(
-        'Add and confirm your settlement bank account details in Nexora Wallet or Organizer Profile before withdrawing funds.'
+        'Add and confirm your settlement bank account details in Bank Details before initiating an EFT payout.'
       );
     }
 
     const destination = `${bankName} ••••${accountNumber.slice(-4)}`;
+    const isMpesa =
+      currency.toUpperCase() === 'KES' &&
+      (bankName.toLowerCase().includes('mpesa') || bankName.toLowerCase().includes('m-pesa'));
 
     const req: PayoutRequest = {
       id: 'pay-' + Date.now(),
       organizerId,
       amountMinor,
       currency,
-      status: 'approved',
+      status: 'pending',
       requestedAt: new Date().toISOString(),
-      processedAt: new Date().toISOString(),
       destinationAccount: destination,
+      payoutRail: isMpesa ? 'mpesa_b2c' : 'eft',
+      settlementUnlockAt: new Date().toISOString(),
     };
 
     this.payouts.unshift(req);
@@ -2622,7 +2618,7 @@ class NexoraStore {
       debitMinor: amountMinor,
       creditMinor: 0,
       currency,
-      description: `Nexora Wallet withdrawal to ${destination}`,
+      description: `T+4 EFT settlement withdrawal to ${destination}`,
       timestamp: new Date().toISOString(),
     };
     this.ledger.unshift(payoutLedgerEntry);
@@ -2630,12 +2626,37 @@ class NexoraStore {
 
     this.logActivity({
       type: 'purchase',
-      title: 'Organizer Wallet Withdrawal',
-      description: `Withdrew ${currency} ${(amountMinor / 100).toFixed(2)} from Nexora Wallet to ${destination}`,
+      title: 'Organizer EFT Payout Initiated',
+      description: `Requested ${currency} ${(amountMinor / 100).toFixed(2)} EFT settlement from Nexora Wallet to ${destination}`,
       actor: organizer?.name || 'Organizer',
     });
 
     return req;
+  }
+
+  public markPayoutStatus(
+    payoutId: string,
+    status: PayoutRequest['status'],
+    transferReference?: string,
+    eftProvider?: string
+  ): PayoutRequest | null {
+    const idx = this.payouts.findIndex(p => p.id === payoutId);
+    if (idx === -1) return null;
+    const isSettled = status === 'processed' || status === 'approved' || status === 'completed' || status === 'processing';
+    const updated: PayoutRequest = {
+      ...this.payouts[idx],
+      status,
+      processedAt: isSettled ? new Date().toISOString() : this.payouts[idx].processedAt,
+      transactionReference: transferReference || this.payouts[idx].transactionReference,
+      eftProvider: eftProvider || this.payouts[idx].eftProvider,
+      destinationAccount:
+        transferReference && !this.payouts[idx].destinationAccount.includes(transferReference)
+          ? `${this.payouts[idx].destinationAccount} · Ref ${transferReference}`
+          : this.payouts[idx].destinationAccount,
+    };
+    this.payouts[idx] = updated;
+    saveToStorage('payouts', this.payouts);
+    return updated;
   }
 
   // Team Management

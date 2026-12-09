@@ -6,7 +6,6 @@ import {
   Clock,
   CreditCard,
   Smartphone,
-  Landmark,
   CheckCircle2,
   AlertTriangle,
   Download,
@@ -26,8 +25,15 @@ import confetti from 'canvas-confetti';
 import { Event, Order, Ticket, AuthUser } from '../../types';
 import { store } from '../../lib/store';
 import { formatCurrency, formatEventDate, formatEventTime } from '../../lib/currencies';
-import { isValidEmail } from '../../lib/security';
+import { isSafeHttpsUrl, isValidEmail } from '../../lib/security';
 import { sendTicketConfirmationEmail } from '../../lib/supabase';
+import {
+  fetchPaymentGatewayStatus,
+  initializeGatewayPayment,
+  verifyGatewayPayment,
+  PaymentGatewayStatus,
+  LivePaymentGatewayProvider,
+} from '../../lib/payments';
 
 interface CheckoutPageProps {
   event: Event;
@@ -39,70 +45,12 @@ interface CheckoutPageProps {
   theme?: 'light' | 'dark';
 }
 
-type PaymentRailId = 'card' | 'ozow' | 'momo';
+type PaymentRailId = 'card' | 'momo';
 
 interface SettlementStage {
   id: string;
   label: string;
   detail: string;
-}
-
-const EFT_BANKS = [
-  'FNB',
-  'Standard Bank',
-  'Capitec',
-  'Nedbank',
-  'Absa',
-  'TymeBank',
-] as const;
-
-const MOMO_CHANNELS = ['M-Pesa', 'MTN MoMo', 'Airtel Money'] as const;
-
-function detectCardBrand(digits: string): string {
-  if (/^4/.test(digits)) return 'Visa';
-  if (/^(5[1-5]|2[2-7])/.test(digits)) return 'Mastercard';
-  if (/^(506|507|650)/.test(digits)) return 'Verve';
-  if (/^3[47]/.test(digits)) return 'Amex';
-  return 'Card';
-}
-
-function formatCardNumberInput(raw: string): string {
-  const digits = raw.replace(/\D/g, '').slice(0, 19);
-  return digits.replace(/(\d{4})(?=\d)/g, '$1 ');
-}
-
-function formatExpiryInput(raw: string): string {
-  const digits = raw.replace(/\D/g, '').slice(0, 4);
-  if (digits.length <= 2) return digits;
-  return `${digits.slice(0, 2)}/${digits.slice(2)}`;
-}
-
-function isValidExpiry(mmYy: string): boolean {
-  const match = /^(\d{2})\/(\d{2})$/.exec(mmYy.trim());
-  if (!match) return false;
-  const month = parseInt(match[1], 10);
-  const year = 2000 + parseInt(match[2], 10);
-  if (month < 1 || month > 12) return false;
-  const now = new Date();
-  const currentYear = now.getFullYear();
-  const currentMonth = now.getMonth() + 1;
-  return year > currentYear || (year === currentYear && month >= currentMonth);
-}
-
-function isValidLuhn(digits: string): boolean {
-  if (digits.length < 13 || digits.length > 19) return false;
-  let sum = 0;
-  let shouldDouble = false;
-  for (let i = digits.length - 1; i >= 0; i--) {
-    let n = parseInt(digits[i], 10);
-    if (shouldDouble) {
-      n *= 2;
-      if (n > 9) n -= 9;
-    }
-    sum += n;
-    shouldDouble = !shouldDouble;
-  }
-  return sum % 10 === 0;
 }
 
 export const CheckoutPage: React.FC<CheckoutPageProps> = ({
@@ -153,24 +101,32 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
   const [applyCredits, setApplyCredits] = useState(false);
   const [customCreditsTokens, setCustomCreditsTokens] = useState<string>('');
 
-  // Region-smart payment rail default
-  const isMomoDefaultCurrency = event.currency === 'KES' || event.currency === 'GHS' || event.currency === 'RWF';
-  const defaultRail: PaymentRailId = isMomoDefaultCurrency ? 'momo' : 'card';
-  const defaultMomoChannel = event.currency === 'GHS' || event.currency === 'RWF' ? 'MTN MoMo' : 'M-Pesa';
+  // Region-smart payment rail default (M-Pesa for KES, Stripe Card elsewhere)
+  const isMpesaDefaultCurrency = event.currency === 'KES';
+  const defaultRail: PaymentRailId = isMpesaDefaultCurrency ? 'momo' : 'card';
   const [selectedRail, setSelectedRail] = useState<PaymentRailId>(defaultRail);
 
-  // Ephemeral payment rail inputs (never written to localStorage or store)
+  // Payment rail inputs
   const [cardHolder, setCardHolder] = useState(currentUser?.name || '');
-  const [cardNumber, setCardNumber] = useState('');
-  const [cardExpiry, setCardExpiry] = useState('');
-  const [cardCvc, setCardCvc] = useState('');
-  const [selectedBank, setSelectedBank] = useState<string>(EFT_BANKS[0]);
-  const [momoChannel, setMomoChannel] = useState<string>(defaultMomoChannel);
   const [momoPhone, setMomoPhone] = useState(currentUser?.phone || '');
 
   // Errors & feedback
   const [formError, setFormError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Live gateway capabilities & active authorization session
+  const [gatewayStatus, setGatewayStatus] = useState<PaymentGatewayStatus | null>(null);
+  const [pendingGatewayTx, setPendingGatewayTx] = useState<{
+    order: Order;
+    provider: LivePaymentGatewayProvider;
+    methodLabel: string;
+    mode: 'redirect' | 'stk_push';
+    authorizationUrl?: string;
+    gatewayReference?: string;
+    customerMessage?: string;
+  } | null>(null);
+  const [isVerifyingPayment, setIsVerifyingPayment] = useState(false);
+  const [verificationNotice, setVerificationNotice] = useState<string | null>(null);
 
   // Settlement pipeline & issued pass state
   const [settlementStageIdx, setSettlementStageIdx] = useState(0);
@@ -178,6 +134,12 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
   const [issuedTickets, setIssuedTickets] = useState<Ticket[]>([]);
   const [ticketQrs, setTicketQrs] = useState<Record<string, string>>({});
   const [isProcessing, setIsProcessing] = useState(false);
+
+  useEffect(() => {
+    void fetchPaymentGatewayStatus().then((status) => {
+      if (status) setGatewayStatus(status);
+    });
+  }, []);
 
   // Inventory reservation countdown
   useEffect(() => {
@@ -194,22 +156,9 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
   const isHoldExpiringSoon = holdSecondsLeft > 0 && holdSecondsLeft <= 120;
   const isHoldExpired = holdSecondsLeft === 0;
 
-  // Regional card processor routing aligned with SUPPORTED_COUNTRIES
-  const regionalCardGateway: Order['paymentProvider'] = useMemo(() => {
-    if (event.currency === 'ZAR' || event.currency === 'NGN' || event.currency === 'GHS') {
-      return 'paystack';
-    }
-    if (event.currency === 'KES' || event.currency === 'RWF') {
-      return 'flutterwave';
-    }
-    return 'stripe_card';
-  }, [event.currency]);
-
-  const cardProcessorLabel = useMemo(() => {
-    if (regionalCardGateway === 'paystack') return 'Paystack 3DS';
-    if (regionalCardGateway === 'flutterwave') return 'Flutterwave 3DS';
-    return 'Stripe 3DS';
-  }, [regionalCardGateway]);
+  // Card processor routed globally via Stripe 3DS
+  const regionalCardGateway: Order['paymentProvider'] = 'stripe_card';
+  const cardProcessorLabel = 'Stripe 3DS';
 
   // Line items & authoritative fee calculation (synced 1:1 with store.createOrder)
   const orderItemsWithDetails = useMemo(
@@ -263,61 +212,43 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     [event, total, creditsRedeemedMinor]
   );
 
-  // Ordered payment rails customized to event currency
+  // Ordered payment rails: Stripe 3DS Card and M-Pesa Mobile Money only
   const orderedRails = useMemo(() => {
     const base: Array<{
       id: PaymentRailId;
       title: string;
       subtitle: string;
       badge?: string;
-      icon: 'card' | 'bank' | 'phone';
+      icon: 'card' | 'phone';
     }> = [
       {
         id: 'card',
-        title: 'Debit or Credit Card',
-        subtitle: `Visa, Mastercard & Verve · Processed via ${cardProcessorLabel}`,
-        badge: event.currency === 'USD' || event.currency === 'NGN' || event.currency === 'ZAR' ? 'Recommended' : undefined,
+        title: 'Debit or Credit Card (Stripe)',
+        subtitle: 'Visa, Mastercard & Global Cards · Processed via Stripe 3DS',
+        badge: !isMpesaDefaultCurrency ? 'Recommended' : undefined,
         icon: 'card',
       },
       {
-        id: 'ozow',
-        title: 'Instant EFT',
-        subtitle: 'Direct bank-to-bank settlement · FNB, Standard Bank, Capitec, Nedbank, Absa',
-        badge: event.currency === 'ZAR' ? 'Zero Card Fees' : undefined,
-        icon: 'bank',
-      },
-      {
         id: 'momo',
-        title: 'Mobile Money',
-        subtitle: 'M-Pesa, MTN MoMo & Airtel Money · Instant mobile wallet checkout',
-        badge: isMomoDefaultCurrency ? 'Recommended' : undefined,
+        title: 'M-Pesa Mobile Money',
+        subtitle: 'Instant STK Push prompt directly to your Safaricom M-Pesa handset',
+        badge: isMpesaDefaultCurrency ? 'Recommended' : undefined,
         icon: 'phone',
       },
     ];
 
-    if (isMomoDefaultCurrency) {
-      const momo = base.find(r => r.id === 'momo')!;
-      const card = base.find(r => r.id === 'card')!;
-      return [momo, card, ...base.filter(r => r.id !== 'momo' && r.id !== 'card')];
-    }
-    if (event.currency === 'ZAR') {
-      const card = base.find(r => r.id === 'card')!;
-      const ozow = base.find(r => r.id === 'ozow')!;
-      return [card, ozow, ...base.filter(r => r.id !== 'card' && r.id !== 'ozow')];
+    if (isMpesaDefaultCurrency) {
+      return [base[1], base[0]];
     }
     return base;
-  }, [event.currency, cardProcessorLabel, isMomoDefaultCurrency]);
+  }, [isMpesaDefaultCurrency]);
 
   const settlementStages: SettlementStage[] = useMemo(() => {
     const railName = isFreeOrder
       ? 'Complimentary Allocation'
       : selectedRail === 'card'
         ? cardProcessorLabel
-        : selectedRail === 'ozow'
-          ? `Instant EFT · ${selectedBank}`
-          : momoChannel === 'M-Pesa'
-            ? 'M-Pesa'
-            : `Mobile Money · ${momoChannel}`;
+        : 'M-Pesa';
 
     return [
       {
@@ -341,7 +272,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
         detail: `Signing unique gate tokens for ${email.trim()}`,
       },
     ];
-  }, [isFreeOrder, selectedRail, cardProcessorLabel, selectedBank, momoChannel, totalTickets, email]);
+  }, [isFreeOrder, selectedRail, cardProcessorLabel, totalTickets, email]);
 
   const handleCopy = (key: string, value: string) => {
     navigator.clipboard?.writeText(value);
@@ -447,60 +378,145 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     }
 
     if (selectedRail === 'card') {
-      const digits = cardNumber.replace(/\D/g, '');
       if (!cardHolder.trim() || cardHolder.trim().length < 2) {
-        return { error: 'Enter the cardholder name as printed on the card.', provider: regionalCardGateway, methodLabel: '' };
+        return { error: 'Enter the cardholder name for billing verification.', provider: 'stripe_card', methodLabel: '' };
       }
-      if (!isValidLuhn(digits)) {
-        return { error: 'Enter a valid debit or credit card number.', provider: regionalCardGateway, methodLabel: '' };
-      }
-      if (!isValidExpiry(cardExpiry)) {
-        return { error: 'Enter a valid future expiry date (MM/YY).', provider: regionalCardGateway, methodLabel: '' };
-      }
-      const cvcDigits = cardCvc.replace(/\D/g, '');
-      if (cvcDigits.length < 3 || cvcDigits.length > 4) {
-        return { error: 'Enter the 3 or 4-digit security code (CVC).', provider: regionalCardGateway, methodLabel: '' };
-      }
-      const brand = detectCardBrand(digits);
       return {
         error: null,
-        provider: regionalCardGateway,
-        methodLabel: `${brand} •••• ${digits.slice(-4)} (${cardProcessorLabel})`,
-      };
-    }
-
-    if (selectedRail === 'ozow') {
-      return {
-        error: null,
-        provider: 'ozow',
-        methodLabel: `Instant EFT · ${selectedBank}`,
+        provider: 'stripe_card',
+        methodLabel: `Bank Card (${cardProcessorLabel})`,
       };
     }
 
     const cleaned = momoPhone.replace(/[^\d+]/g, '');
-    if (cleaned.replace(/\D/g, '').length < 8) {
+    if (cleaned.replace(/\D/g, '').length < 9) {
       return {
-        error:
-          momoChannel === 'M-Pesa'
-            ? 'Enter a valid M-Pesa mobile number (e.g. +254 712 345 678).'
-            : `Enter your registered ${momoChannel} mobile number.`,
-        provider: momoChannel === 'M-Pesa' ? 'mpesa' : 'flutterwave',
-        methodLabel: '',
-      };
-    }
-    if (momoChannel === 'M-Pesa') {
-      return {
-        error: null,
+        error: 'Enter a valid M-Pesa mobile number (e.g. +254 712 345 678).',
         provider: 'mpesa',
-        methodLabel: `M-Pesa · ${momoPhone.trim()}`,
+        methodLabel: '',
       };
     }
     return {
       error: null,
-      provider: 'flutterwave',
-      methodLabel: `${momoChannel} · ${momoPhone.trim()}`,
+      provider: 'mpesa',
+      methodLabel: `M-Pesa · ${momoPhone.trim()}`,
     };
   };
+
+  const completeVerifiedIssuance = async (
+    reservedOrder: Order,
+    provider: Order['paymentProvider'],
+    methodLabel: string
+  ) => {
+    setSettlementStageIdx(2);
+    const finalizeRes = await store.finalizeOrderPaymentAsync(reservedOrder.id, provider, methodLabel);
+    if (!finalizeRes.success || finalizeRes.tickets.length === 0) {
+      throw new Error(finalizeRes.error || 'Payment settlement failed. No funds were captured.');
+    }
+
+    const finalOrder = finalizeRes.order || reservedOrder;
+    setOrder(finalOrder);
+
+    setSettlementStageIdx(3);
+    const tickets = finalizeRes.tickets;
+    const qrs: Record<string, string> = {};
+    for (const t of tickets) {
+      try {
+        qrs[t.id] = await QRCode.toDataURL(t.qrPayload, {
+          width: 360,
+          margin: 1,
+          color: { dark: '#0A0A0C', light: '#FFFFFF' },
+        });
+      } catch (err) {
+        console.error('QR generation error:', err);
+      }
+    }
+
+    setTicketQrs(qrs);
+    setIssuedTickets(tickets);
+    onTicketsIssued(tickets);
+
+    void sendTicketConfirmationEmail({
+      customerEmail: finalOrder.customerEmail,
+      customerName: finalOrder.customerName,
+      eventTitle: event.title,
+      orderReference: finalOrder.orderReference,
+      tickets: tickets.map((t) => ({
+        ticketCode: t.ticketCode,
+        tierName: t.tierName,
+        eventVenue: t.eventVenue,
+      })),
+    });
+
+    setPendingGatewayTx(null);
+    await new Promise(r => window.setTimeout(r, 220));
+    setStep(4);
+
+    try {
+      confetti({
+        particleCount: 75,
+        spread: 68,
+        origin: { y: 0.6 },
+      });
+    } catch {
+      // Ignore confetti errors in headless environments
+    }
+  };
+
+  const handleVerifyPendingGateway = async (silent = false) => {
+    if (!pendingGatewayTx || isVerifyingPayment) return;
+    if (!silent) {
+      setVerificationNotice(null);
+    }
+    setIsVerifyingPayment(true);
+    try {
+      const verifyRes = await verifyGatewayPayment({
+        provider: pendingGatewayTx.provider,
+        orderReference: pendingGatewayTx.order.orderReference,
+        gatewayReference: pendingGatewayTx.gatewayReference,
+        amountMinor: pendingGatewayTx.order.totalMinor,
+        currency: pendingGatewayTx.order.currency,
+      });
+
+      if (verifyRes.verified) {
+        await completeVerifiedIssuance(
+          pendingGatewayTx.order,
+          pendingGatewayTx.provider,
+          verifyRes.gatewayReference
+            ? `${pendingGatewayTx.methodLabel} · Ref ${verifyRes.gatewayReference}`
+            : pendingGatewayTx.methodLabel
+        );
+      } else if (verifyRes.status === 'failed') {
+        setPendingGatewayTx(null);
+        setFormError(verifyRes.message || 'Gateway declined the payment authorization.');
+        setStep(2);
+      } else if (!silent) {
+        setVerificationNotice(
+          verifyRes.message || 'Payment not confirmed yet by gateway. Complete authorization and click Verify again.'
+        );
+      }
+    } catch (err: any) {
+      if (!silent) {
+        setVerificationNotice(err?.message || 'Unable to verify transaction yet.');
+      }
+    } finally {
+      setIsVerifyingPayment(false);
+    }
+  };
+
+  useEffect(() => {
+    if (step !== 3 || !pendingGatewayTx) return;
+    let attempts = 0;
+    const interval = window.setInterval(() => {
+      attempts += 1;
+      if (attempts > 45) {
+        window.clearInterval(interval);
+        return;
+      }
+      void handleVerifyPendingGateway(true);
+    }, 4500);
+    return () => window.clearInterval(interval);
+  }, [step, pendingGatewayTx]);
 
   const handleCompleteOrder = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -519,13 +535,13 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     }
 
     setFormError(null);
+    setVerificationNotice(null);
     setIsProcessing(true);
     setSettlementStageIdx(0);
     setStep(3);
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
     try {
-      await new Promise(r => window.setTimeout(r, 260));
       const orderRes = await store.createOrderAsync({
         eventId: event.id,
         customerName: name.trim(),
@@ -543,67 +559,42 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
 
       setOrder(orderRes.order);
       setSettlementStageIdx(1);
-      await new Promise(r => window.setTimeout(r, 340));
 
-      setSettlementStageIdx(2);
-      await new Promise(r => window.setTimeout(r, 260));
-
-      const finalizeRes = await store.finalizeOrderPaymentAsync(orderRes.order.id, provider, methodLabel);
-      if (!finalizeRes.success || finalizeRes.tickets.length === 0) {
-        throw new Error(finalizeRes.error || 'Payment settlement failed. No funds were captured.');
+      // Zero-balance orders (free passes or 100% NXR credit coverage) settle directly without a PSP
+      if (orderRes.order.totalMinor === 0) {
+        await completeVerifiedIssuance(orderRes.order, provider, methodLabel);
+        return;
       }
 
-      const finalOrder = finalizeRes.order || orderRes.order;
-      setOrder(finalOrder);
-
-      setSettlementStageIdx(3);
-      const tickets = finalizeRes.tickets;
-      const qrs: Record<string, string> = {};
-      for (const t of tickets) {
-        try {
-          qrs[t.id] = await QRCode.toDataURL(t.qrPayload, {
-            width: 360,
-            margin: 1,
-            color: { dark: '#0A0A0C', light: '#FFFFFF' },
-          });
-        } catch (err) {
-          console.error('QR generation error:', err);
-        }
-      }
-
-      setTicketQrs(qrs);
-      setIssuedTickets(tickets);
-      onTicketsIssued(tickets);
-
-      void sendTicketConfirmationEmail({
-        customerEmail: finalOrder.customerEmail,
-        customerName: finalOrder.customerName,
+      const gatewayProvider = provider as LivePaymentGatewayProvider;
+      const initRes = await initializeGatewayPayment({
+        provider: gatewayProvider,
+        orderReference: orderRes.order.orderReference,
+        orderId: orderRes.order.id,
+        email: orderRes.order.customerEmail,
+        customerName: orderRes.order.customerName,
+        phone: (momoPhone || phone).trim(),
         eventTitle: event.title,
-        orderReference: finalOrder.orderReference,
-        tickets: tickets.map((t) => ({
-          ticketCode: t.ticketCode,
-          tierName: t.tierName,
-          eventVenue: t.eventVenue,
-        })),
+        amountMinor: orderRes.order.totalMinor,
+        currency: orderRes.order.currency,
+        callbackUrl: `${window.location.origin}/checkout`,
       });
 
-      // Clear sensitive ephemeral card fields immediately on settlement
-      setCardNumber('');
-      setCardExpiry('');
-      setCardCvc('');
-
-      await new Promise(r => window.setTimeout(r, 220));
-      setStep(4);
-
-      try {
-        confetti({
-          particleCount: 75,
-          spread: 68,
-          origin: { y: 0.6 },
-        });
-      } catch {
-        // Ignore confetti errors in headless environments
+      if (!initRes.initialized) {
+        throw new Error(
+          initRes.error || 'Live payment gateway is not configured for this rail yet.'
+        );
       }
+
+      setPendingGatewayTx({
+        order: orderRes.order,
+        provider: gatewayProvider,
+        methodLabel,
+        mode: initRes.mode || 'redirect',
+        authorizationUrl: initRes.authorizationUrl,
+        gatewayReference: initRes.gatewayReference,
+        customerMessage: initRes.customerMessage,
+      });
     } catch (err: any) {
       setFormError(err?.message || 'Transaction could not be settled. Review your details and try again.');
       setStep(2);
@@ -731,8 +722,13 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
   const hairlineDivider = isDark ? 'h-px w-full bg-white/10' : 'h-px w-full bg-black/10';
   const mutedText = isDark ? 'text-neutral-400' : 'text-neutral-600';
 
-  const cardDigitsOnly = cardNumber.replace(/\D/g, '');
-  const detectedCardBrand = cardDigitsOnly.length > 0 ? detectCardBrand(cardDigitsOnly) : null;
+  const activeGatewayKeyConfigured = useMemo(() => {
+    if (!gatewayStatus) return null;
+    if (selectedRail === 'card') {
+      return gatewayStatus.providers.stripe_card;
+    }
+    return gatewayStatus.providers.mpesa;
+  }, [gatewayStatus, selectedRail]);
 
   return (
     <div
@@ -1137,202 +1133,104 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                                     className="mt-1 w-4 h-4 accent-amber-500 cursor-pointer"
                                   />
                                   <div className="flex-1 min-w-0 space-y-1">
-                                    <div className="flex flex-wrap items-center justify-between gap-2">
-                                      <span className="font-bold text-sm inline-flex items-center gap-2">
-                                        {rail.icon === 'card' && <CreditCard className="w-4 h-4 text-amber-500" />}
-                                        {rail.icon === 'bank' && <Landmark className="w-4 h-4 text-emerald-500" />}
-                                        {rail.icon === 'phone' && <Smartphone className="w-4 h-4 text-emerald-500" />}
-                                        <span>{rail.title}</span>
-                                      </span>
-                                      {rail.badge && (
-                                        <span className="text-[11px] font-mono font-bold text-emerald-500 uppercase tracking-wider">
-                                          {rail.badge}
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <span className="font-bold text-sm inline-flex items-center gap-2">
+                                          {rail.icon === 'card' && <CreditCard className="w-4 h-4 text-amber-500" />}
+                                          {rail.icon === 'phone' && <Smartphone className="w-4 h-4 text-emerald-500" />}
+                                          <span>{rail.title}</span>
                                         </span>
-                                      )}
-                                    </div>
-                                    <p className={`text-xs ${mutedText}`}>{rail.subtitle}</p>
-                                  </div>
-                                </label>
-
-                                {/* Contextual Inline Configuration Panel */}
-                                {isSelected && rail.id === 'card' && (
-                                  <div className="px-4 pb-5 pt-1 space-y-3.5">
-                                    <div className={hairlineDivider} />
-                                    <div className="pt-2 space-y-3">
-                                      <div>
-                                        <label
-                                          htmlFor="card-holder"
-                                          className={`block text-[11px] font-mono font-bold mb-1 ${mutedText}`}
-                                        >
-                                          Cardholder Name
-                                        </label>
-                                        <input
-                                          id="card-holder"
-                                          type="text"
-                                          autoComplete="cc-name"
-                                          value={cardHolder}
-                                          onChange={e => setCardHolder(e.target.value)}
-                                          placeholder="Name on card"
-                                          className={`w-full min-h-10 px-3.5 py-2.5 rounded-xl text-sm focus:outline-none ${inputSurface}`}
-                                        />
+                                        {rail.badge && (
+                                          <span className="text-[11px] font-mono font-bold text-emerald-500 uppercase tracking-wider">
+                                            {rail.badge}
+                                          </span>
+                                        )}
                                       </div>
+                                      <p className={`text-xs ${mutedText}`}>{rail.subtitle}</p>
+                                    </div>
+                                  </label>
 
-                                      <div>
-                                        <div className="flex items-center justify-between mb-1">
+                                  {/* Contextual Inline Configuration Panel */}
+                                  {isSelected && rail.id === 'card' && (
+                                    <div className="px-4 pb-5 pt-1 space-y-3.5">
+                                      <div className={hairlineDivider} />
+                                      <div className="pt-2 space-y-3">
+                                        <div>
                                           <label
-                                            htmlFor="card-number"
-                                            className={`block text-[11px] font-mono font-bold ${mutedText}`}
+                                            htmlFor="card-holder"
+                                            className={`block text-[11px] font-mono font-bold mb-1 ${mutedText}`}
                                           >
-                                            Card Number
+                                            Cardholder Name
                                           </label>
-                                          {detectedCardBrand && (
-                                            <span className="text-[11px] font-mono font-bold uppercase text-amber-500">
-                                              {detectedCardBrand}
+                                          <input
+                                            id="card-holder"
+                                            type="text"
+                                            autoComplete="cc-name"
+                                            value={cardHolder}
+                                            onChange={e => setCardHolder(e.target.value)}
+                                            placeholder="Full name as printed on card"
+                                            className={`w-full min-h-10 px-3.5 py-2.5 rounded-xl text-sm focus:outline-none ${inputSurface}`}
+                                          />
+                                        </div>
+
+                                        <div className={`p-3.5 rounded-xl text-xs space-y-1 ${surfaceInner}`}>
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span className="font-bold">PCI-DSS Hosted {cardProcessorLabel}</span>
+                                            {activeGatewayKeyConfigured !== null && (
+                                              <span
+                                                className={`text-[10px] font-mono font-bold uppercase ${
+                                                  activeGatewayKeyConfigured ? 'text-emerald-500' : 'text-amber-500'
+                                                }`}
+                                              >
+                                                {activeGatewayKeyConfigured ? 'Live Gateway Ready' : 'Secret Key Pending'}
+                                              </span>
+                                            )}
+                                          </div>
+                                          <p className={`text-[11px] font-mono ${mutedText}`}>
+                                            You will complete 3D-Secure card entry directly on Stripe&apos;s hosted checkout. Card numbers never touch Nexora servers.
+                                          </p>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {isSelected && rail.id === 'momo' && (
+                                    <div className="px-4 pb-5 pt-1 space-y-3">
+                                      <div className={hairlineDivider} />
+                                      <div className="pt-2 space-y-3">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="text-xs font-bold text-emerald-500">M-Pesa Express STK Push</span>
+                                          {activeGatewayKeyConfigured !== null && (
+                                            <span
+                                              className={`text-[10px] font-mono font-bold uppercase ${
+                                                activeGatewayKeyConfigured ? 'text-emerald-500' : 'text-amber-500'
+                                              }`}
+                                            >
+                                              {activeGatewayKeyConfigured ? 'Live Gateway Ready' : 'Secret Key Pending'}
                                             </span>
                                           )}
                                         </div>
-                                        <input
-                                          id="card-number"
-                                          type="text"
-                                          inputMode="numeric"
-                                          autoComplete="cc-number"
-                                          value={cardNumber}
-                                          onChange={e => setCardNumber(formatCardNumberInput(e.target.value))}
-                                          placeholder="4532 •••• •••• ••••"
-                                          className={`w-full min-h-10 px-3.5 py-2.5 rounded-xl text-sm font-mono tabular-nums focus:outline-none ${inputSurface}`}
-                                        />
-                                      </div>
-
-                                      <div className="grid grid-cols-2 gap-3">
                                         <div>
                                           <label
-                                            htmlFor="card-expiry"
+                                            htmlFor="momo-phone"
                                             className={`block text-[11px] font-mono font-bold mb-1 ${mutedText}`}
                                           >
-                                            Expiry (MM/YY)
+                                            M-Pesa Mobile Number
                                           </label>
                                           <input
-                                            id="card-expiry"
-                                            type="text"
-                                            inputMode="numeric"
-                                            autoComplete="cc-exp"
-                                            value={cardExpiry}
-                                            onChange={e => setCardExpiry(formatExpiryInput(e.target.value))}
-                                            placeholder="MM/YY"
-                                            className={`w-full min-h-10 px-3.5 py-2.5 rounded-xl text-sm font-mono tabular-nums focus:outline-none ${inputSurface}`}
+                                            id="momo-phone"
+                                            type="tel"
+                                            value={momoPhone}
+                                            onChange={e => setMomoPhone(e.target.value)}
+                                            placeholder="+254 712 345 678"
+                                            className={`w-full max-w-sm min-h-10 px-3.5 py-2.5 rounded-xl text-sm font-mono tabular-nums focus:outline-none ${inputSurface}`}
                                           />
-                                        </div>
-                                        <div>
-                                          <label
-                                            htmlFor="card-cvc"
-                                            className={`block text-[11px] font-mono font-bold mb-1 ${mutedText}`}
-                                          >
-                                            Security Code (CVC)
-                                          </label>
-                                          <input
-                                            id="card-cvc"
-                                            type="password"
-                                            inputMode="numeric"
-                                            autoComplete="cc-csc"
-                                            maxLength={4}
-                                            value={cardCvc}
-                                            onChange={e => setCardCvc(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                                            placeholder="•••"
-                                            className={`w-full min-h-10 px-3.5 py-2.5 rounded-xl text-sm font-mono tabular-nums focus:outline-none ${inputSurface}`}
-                                          />
+                                          <p className={`text-[11px] font-mono mt-2 ${mutedText}`}>
+                                            Approve the M-Pesa STK Push prompt on your handset to authorize {formatCurrency(total, event.currency)}.
+                                          </p>
                                         </div>
                                       </div>
-
-                                      <p className={`text-[11px] font-mono ${mutedText}`}>
-                                        Tokenized via {cardProcessorLabel} · Card numbers are never persisted on Nexora servers.
-                                      </p>
                                     </div>
-                                  </div>
-                                )}
-
-                                {isSelected && rail.id === 'ozow' && (
-                                  <div className="px-4 pb-5 pt-1 space-y-3">
-                                    <div className={hairlineDivider} />
-                                    <p className={`text-[11px] font-mono font-bold pt-2 ${mutedText}`}>
-                                      Select Your Bank
-                                    </p>
-                                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                                      {EFT_BANKS.map(bank => {
-                                        const active = selectedBank === bank;
-                                        return (
-                                          <button
-                                            key={bank}
-                                            type="button"
-                                            onClick={() => setSelectedBank(bank)}
-                                            className={`min-h-10 px-3 py-2 rounded-xl text-xs font-semibold text-left transition-all cursor-pointer ${
-                                              active
-                                                ? isDark
-                                                  ? 'bg-white text-black'
-                                                  : 'bg-black text-white'
-                                                : surfaceInner
-                                            }`}
-                                          >
-                                            {bank}
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                    <p className={`text-[11px] font-mono ${mutedText}`}>
-                                      Instant bank-to-bank EFT clearing with {selectedBank} · Zero card surcharge.
-                                    </p>
-                                  </div>
-                                )}
-
-                                {isSelected && rail.id === 'momo' && (
-                                  <div className="px-4 pb-5 pt-1 space-y-3">
-                                    <div className={hairlineDivider} />
-                                    <div className="pt-2 space-y-3">
-                                      <div className="flex flex-wrap gap-2">
-                                        {MOMO_CHANNELS.map(ch => {
-                                          const active = momoChannel === ch;
-                                          return (
-                                            <button
-                                              key={ch}
-                                              type="button"
-                                              onClick={() => {
-                                                setFormError(null);
-                                                setMomoChannel(ch);
-                                              }}
-                                              className={`min-h-9 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-                                                active
-                                                  ? isDark
-                                                    ? 'bg-white text-black'
-                                                    : 'bg-black text-white'
-                                                  : surfaceInner
-                                              }`}
-                                            >
-                                              {ch}
-                                            </button>
-                                          );
-                                        })}
-                                      </div>
-                                      <div>
-                                        <label
-                                          htmlFor="momo-phone"
-                                          className={`block text-[11px] font-mono font-bold mb-1 ${mutedText}`}
-                                        >
-                                          {momoChannel} Mobile Number
-                                        </label>
-                                        <input
-                                          id="momo-phone"
-                                          type="tel"
-                                          value={momoPhone}
-                                          onChange={e => setMomoPhone(e.target.value)}
-                                          placeholder={momoChannel === 'M-Pesa' ? '+254 712 345 678' : '+233 24 000 0000'}
-                                          className={`w-full max-w-sm min-h-10 px-3.5 py-2.5 rounded-xl text-sm font-mono tabular-nums focus:outline-none ${inputSurface}`}
-                                        />
-                                        <p className={`text-[11px] font-mono mt-2 ${mutedText}`}>
-                                          Approve the {momoChannel} payment prompt on your device to authorize {formatCurrency(total, event.currency)}.
-                                        </p>
-                                      </div>
-                                    </div>
-                                  </div>
-                                )}
+                                  )}
                               </div>
                             );
                           })}
@@ -1630,6 +1528,73 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                   );
                 })}
               </div>
+              {pendingGatewayTx && (
+                <>
+                  <div className={hairlineDivider} />
+                  <div className={`p-5 rounded-2xl space-y-4 ${surfaceInner}`}>
+                    <div className="space-y-1">
+                      <p className="text-xs font-mono uppercase tracking-wider text-amber-500 font-bold">
+                        {pendingGatewayTx.mode === 'stk_push'
+                          ? 'M-Pesa STK Push Sent'
+                          : 'Complete Authorization in Gateway'}
+                      </p>
+                      <p className={`text-xs ${mutedText}`}>
+                        {pendingGatewayTx.mode === 'stk_push'
+                          ? pendingGatewayTx.customerMessage ||
+                            'Check your mobile phone and enter your M-Pesa PIN to authorize payment.'
+                          : `Order ${pendingGatewayTx.order.orderReference} has been initialized with ${pendingGatewayTx.provider.toUpperCase()}. Complete payment below, then verification will issue your QR passes.`}
+                      </p>
+                    </div>
+
+                    {pendingGatewayTx.authorizationUrl && isSafeHttpsUrl(pendingGatewayTx.authorizationUrl) && (
+                      <a
+                        href={pendingGatewayTx.authorizationUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className={`w-full min-h-11 py-3 px-4 rounded-xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition-colors ${
+                          isDark
+                            ? 'bg-amber-400 hover:bg-amber-300 text-black'
+                            : 'bg-black hover:bg-neutral-800 text-white'
+                        }`}
+                      >
+                        <Lock className="w-4 h-4" />
+                        <span>Open Secure Payment Window</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    )}
+
+                    {verificationNotice && (
+                      <p className="text-xs font-mono text-amber-500">{verificationNotice}</p>
+                    )}
+
+                    <div className="flex flex-col sm:flex-row gap-2.5">
+                      <button
+                        type="button"
+                        disabled={isVerifyingPayment}
+                        onClick={() => void handleVerifyPendingGateway(false)}
+                        className={`flex-1 min-h-10 py-2.5 px-4 rounded-xl text-xs font-bold uppercase tracking-wider cursor-pointer transition-colors disabled:opacity-50 ${
+                          isDark
+                            ? 'bg-emerald-500 hover:bg-emerald-400 text-black'
+                            : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                        }`}
+                      >
+                        {isVerifyingPayment ? 'Checking Gateway...' : 'Verify Payment & Issue Passes'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPendingGatewayTx(null);
+                          setVerificationNotice(null);
+                          setStep(2);
+                        }}
+                        className={`min-h-10 py-2.5 px-4 rounded-xl text-xs font-semibold cursor-pointer ${surfacePanel}`}
+                      >
+                        Change Method
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           </div>
         )}

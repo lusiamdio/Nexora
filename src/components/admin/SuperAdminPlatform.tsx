@@ -85,6 +85,7 @@ import {
   clearAdminSessionToken,
   isSafeHttpsUrl,
 } from '../../lib/security';
+import { disburseOrganizerPayout } from '../../lib/payments';
 
 
 interface SuperAdminPlatformProps {
@@ -402,11 +403,80 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
     }, 5000);
   };
 
+  const [disbursingPayoutId, setDisbursingPayoutId] = useState<string | null>(null);
+  const [payoutRefreshTick, setPayoutRefreshTick] = useState(0);
+
   // Compute Platform Totals & Metrics (Pure zero-baseline from authentic transactions)
   const allOrders = store.getOrders();
   const allTickets = store.getTickets();
   const allCheckInLogs = store.getCheckInLogs();
-  const pendingPayouts = store.getPayouts().filter(p => p.status === 'pending');
+  const pendingPayouts = useMemo(
+    () => store.getPayouts().filter(p => p.status === 'pending'),
+    [payoutRefreshTick]
+  );
+
+  const handleDisbursePendingPayout = async (payout: {
+    id: string;
+    organizerId: string;
+    amountMinor: number;
+    currency: string;
+    destinationAccount: string;
+  }) => {
+    if (payoutsLocked) {
+      showNotification('warning', 'Payouts Frozen', 'Disable the Global Payout Freeze circuit breaker before disbursing funds.');
+      return;
+    }
+    const org = organizers.find(o => o.id === payout.organizerId);
+    if (!org?.bankDetails?.bankName || !org?.bankDetails?.accountNumber) {
+      showNotification('error', 'Missing Bank Details', 'Organizer does not have confirmed bank settlement details.');
+      return;
+    }
+    setDisbursingPayoutId(payout.id);
+    try {
+      const balance = store.getOrganizerBalance(org.id);
+      const clearedEndDates = balance.eventHoldings
+        .filter(h => h.isClearedForEft && h.endDate)
+        .map(h => h.endDate);
+
+      const res = await disburseOrganizerPayout({
+        organizerId: org.id,
+        payoutRequestId: payout.id,
+        amountMinor: payout.amountMinor,
+        currency: payout.currency,
+        bankName: org.bankDetails.bankName,
+        accountNumber: org.bankDetails.accountNumber,
+        accountHolder: org.bankDetails.accountHolder || org.name,
+        branchCode: org.bankDetails.branchCode,
+        swiftCode: org.bankDetails.swiftCode,
+        country: org.bankDetails.country,
+        accountType: org.bankDetails.accountType,
+        eventEndDates: clearedEndDates,
+      });
+      if (res.disbursed) {
+        store.markPayoutStatus(payout.id, 'processed', res.transferReference);
+        setPayoutRefreshTick(t => t + 1);
+        showNotification(
+          'success',
+          'Real-Time EFT Transfer Initiated',
+          `${formatCurrency(payout.amountMinor, payout.currency)} sent via ${res.provider?.toUpperCase()} · Ref ${res.transferReference}`
+        );
+      } else {
+        showNotification(
+          res.code === 'PAYOUT_PSP_NOT_CONFIGURED' || res.code === 'EFT_T4_HOLD_ACTIVE'
+            ? 'warning'
+            : 'error',
+          res.code === 'EFT_T4_HOLD_ACTIVE'
+            ? 'T+4 Business-Day Hold Active'
+            : res.code === 'PAYOUT_PSP_NOT_CONFIGURED'
+              ? 'Gateway Secret Key Required'
+              : 'EFT Transfer Failed',
+          res.error || 'Could not initiate EFT bank transfer.'
+        );
+      }
+    } finally {
+      setDisbursingPayoutId(null);
+    }
+  };
   const totalGMVMinor = allOrders.reduce((acc, o) => acc + o.totalMinor, 0);
   const platformCommissionMinor = Math.round(totalGMVMinor * 0.05);
   const escrowLiabilityMinor = Math.round(totalGMVMinor * 0.88);
@@ -1700,7 +1770,7 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
                       </span>
                     </div>
                     <p className="text-xs font-mono opacity-60 mt-0.5">
-                      Autonomous synthesis of cross-market liquidity, M-Pesa / Paystack settlement uptime, and risk velocity
+                      Autonomous synthesis of cross-market liquidity, Stripe / M-Pesa settlement uptime, and risk velocity
                     </p>
                   </div>
                 </div>
@@ -1854,11 +1924,11 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
                   
                   <div className={`p-3 rounded-xl border ${isDark ? 'bg-black/40 border-white/5' : 'bg-neutral-50 border-black/5'}`}>
                     <div className="flex items-center justify-between text-xs font-mono">
-                      <span className="font-bold">Paystack (ZA, NG, GH)</span>
+                      <span className="font-bold">Stripe Global Cards</span>
                       <span className="w-2 h-2 rounded-full bg-emerald-400" />
                     </div>
-                    <div className="text-xs font-mono opacity-60 mt-1">3DS Cards & EFT Standby</div>
-                    <div className="text-[10px] text-emerald-400 font-mono mt-0.5">Webhook sig: SHA512 Enforced</div>
+                    <div className="text-xs font-mono opacity-60 mt-1">3DS Hosted Checkout Standby</div>
+                    <div className="text-[10px] text-emerald-400 font-mono mt-0.5">Webhook sig: SHA256 Enforced</div>
                   </div>
 
                   <div className={`p-3 rounded-xl border ${isDark ? 'bg-black/40 border-white/5' : 'bg-neutral-50 border-black/5'}`}>
@@ -1868,24 +1938,6 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
                     </div>
                     <div className="text-xs font-mono opacity-60 mt-1">STK Push Receiver Standby</div>
                     <div className="text-[10px] text-emerald-400 font-mono mt-0.5">Safaricom B2C Bridge Ready</div>
-                  </div>
-
-                  <div className={`p-3 rounded-xl border ${isDark ? 'bg-black/40 border-white/5' : 'bg-neutral-50 border-black/5'}`}>
-                    <div className="flex items-center justify-between text-xs font-mono">
-                      <span className="font-bold">Flutterwave (All Africa)</span>
-                      <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                    </div>
-                    <div className="text-xs font-mono opacity-60 mt-1">Multi-Currency Rail Ready</div>
-                    <div className="text-[10px] text-emerald-400 font-mono mt-0.5">Mobile Money clearing Ready</div>
-                  </div>
-
-                  <div className={`p-3 rounded-xl border ${isDark ? 'bg-black/40 border-white/5' : 'bg-neutral-50 border-black/5'}`}>
-                    <div className="flex items-center justify-between text-xs font-mono">
-                      <span className="font-bold">Ozow Instant EFT (ZA)</span>
-                      <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                    </div>
-                    <div className="text-xs font-mono opacity-60 mt-1">Capitec, Standard, FNB, Nedbank</div>
-                    <div className="text-[10px] text-emerald-400 font-mono mt-0.5">Direct bank clearing Ready</div>
                   </div>
 
                   <div className={`p-3 rounded-xl border ${isDark ? 'bg-black/40 border-white/5' : 'bg-neutral-50 border-black/5'}`}>
@@ -2065,22 +2117,32 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
                   {pendingPayouts.map(payout => (
                     <div
                       key={payout.id}
-                      className={`p-3 rounded-xl border flex items-center justify-between gap-3 ${
+                      className={`p-3 rounded-xl border flex flex-wrap items-center justify-between gap-3 ${
                         isDark ? 'bg-black/40 border-white/5' : 'bg-neutral-50 border-black/5'
                       }`}
                     >
                       <div>
                         <div className="text-xs font-mono font-bold">Payout Clearing: {payout.id}</div>
                         <div className="text-[10px] opacity-60 font-mono">
-                          {formatCurrency(payout.amountMinor, payout.currency)} ({payout.destinationAccount}) awaiting audit sign-off
+                          {formatCurrency(payout.amountMinor, payout.currency)} ({payout.destinationAccount}) awaiting transfer
                         </div>
                       </div>
-                      <button
-                        onClick={() => setCurrentSection('ledger')}
-                        className="px-2.5 py-1 rounded border border-white/20 hover:bg-white/10 text-[11px] font-mono font-semibold shrink-0 cursor-pointer"
-                      >
-                        Audit Ledger →
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={disbursingPayoutId === payout.id}
+                          onClick={() => void handleDisbursePendingPayout(payout)}
+                          className="px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-black text-[11px] font-mono font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          {disbursingPayoutId === payout.id ? 'Sending...' : 'Disburse →'}
+                        </button>
+                        <button
+                          onClick={() => setCurrentSection('ledger')}
+                          className="px-2.5 py-1 rounded border border-white/20 hover:bg-white/10 text-[11px] font-mono font-semibold cursor-pointer"
+                        >
+                          Audit Ledger →
+                        </button>
+                      </div>
                     </div>
                   ))}
 
@@ -2923,7 +2985,7 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
                       {(aiRiskReports[activeUser.id]?.fraudSignals || [
                         activeUser.status === 'suspended' ? 'Chargeback dispute filed with issuing bank' : 'Consistent African mobile signature',
                         activeUser.twoFactorEnabled ? 'Cryptographic 2FA verified' : 'Single factor credential login',
-                        `${store.getUserOrders(activeUser.id).length} order(s) processed through Paystack / M-Pesa`
+                        `${store.getUserOrders(activeUser.id).length} order(s) processed through Stripe / M-Pesa`
                       ]).map((sig: string, idx: number) => (
                         <li key={idx}>{sig}</li>
                       ))}
@@ -2989,7 +3051,7 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
                     User Orders & Checkout History ({store.getUserOrders(activeUser.id).length})
                   </h3>
                   <span className="text-xs font-mono opacity-50">
-                    Direct integration with Paystack, Ozow, M-Pesa, and Flutterwave
+                    Direct integration with Stripe &amp; M-Pesa
                   </span>
                 </div>
 
@@ -4153,7 +4215,7 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
                 const country = SUPPORTED_COUNTRIES[gate.countryCode];
                 const checks = [
                   { key: 'legalEntityApproved' as const, label: 'Local Corporate Entity & Tax Registration' },
-                  { key: 'paymentProviderLive' as const, label: 'Primary Payment Rail (Paystack / M-Pesa / Ozow)' },
+                  { key: 'paymentProviderLive' as const, label: 'Primary Payment Rail (Stripe / M-Pesa)' },
                   { key: 'settlementCurrencyConfirmed' as const, label: 'B2C Bank Payout Rail Live & Reconciled' },
                   { key: 'compliantFundsFlowModel' as const, label: 'Post-Event Escrow & Reserve Model Verified' },
                   { key: 'refundProceduresDocumented' as const, label: 'Consumer Protection & Refund Policy Localized' },
@@ -4609,29 +4671,29 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4 font-mono text-xs">
                 <div className="p-3.5 rounded-xl bg-black/40 border border-white/5 space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <span className="font-bold text-white">Paystack Adapter</span>
-                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-neutral-500/20 text-neutral-300">Disabled</span>
-                  </div>
-                  <div className="text-[11px] opacity-70">Webhook Receiver Not Active</div>
-                  <div className="text-[10px] opacity-40">Gateway webhook secret removed</div>
-                </div>
-
-                <div className="p-3.5 rounded-xl bg-black/40 border border-white/5 space-y-1.5">
-                  <div className="flex items-center justify-between">
                     <span className="font-bold text-white">Stripe Adapter</span>
-                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-neutral-500/20 text-neutral-300">Disabled</span>
+                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">/api/webhooks/stripe</span>
                   </div>
-                  <div className="text-[11px] opacity-70">Webhook Receiver Not Active</div>
-                  <div className="text-[10px] opacity-40">Gateway webhook secret removed</div>
+                  <div className="text-[11px] opacity-70">HMAC-SHA256 Timestamped Signature Verification</div>
+                  <div className="text-[10px] opacity-40">Requires STRIPE_WEBHOOK_SECRET in Settings &gt; Secrets</div>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-black/40 border border-white/5 space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <span className="font-bold text-white">Flutterwave Adapter</span>
-                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-neutral-500/20 text-neutral-300">Disabled</span>
+                    <span className="font-bold text-white">M-Pesa Daraja Adapter</span>
+                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">/api/webhooks/mpesa</span>
                   </div>
-                  <div className="text-[11px] opacity-70">Webhook Receiver Not Active</div>
-                  <div className="text-[10px] opacity-40">Gateway webhook secret removed</div>
+                  <div className="text-[11px] opacity-70">STK Push &amp; B2C Callback Receiver</div>
+                  <div className="text-[10px] opacity-40">Verified against active CheckoutRequestID sessions</div>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-black/40 border border-white/5 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-white">EFT Bank Clearing Adapter</span>
+                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">/api/webhooks/eft</span>
+                  </div>
+                  <div className="text-[11px] opacity-70">T+4 Business-Day Wise / Stripe EFT Webhook</div>
+                  <div className="text-[10px] opacity-40">Requires EFT_WEBHOOK_SECRET in Settings &gt; Secrets</div>
                 </div>
               </div>
             </div>

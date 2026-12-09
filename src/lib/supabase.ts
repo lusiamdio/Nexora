@@ -1,5 +1,15 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import type { Event, EventCategory, EventFormat, Order, OrganizerProfile, Ticket, TicketTier } from '../types';
+import type {
+  Event,
+  EventCategory,
+  EventFormat,
+  LedgerEntry,
+  Order,
+  OrganizerProfile,
+  PayoutRequest,
+  Ticket,
+  TicketTier,
+} from '../types';
 import { isSafeHttpsUrl, safeJsonParse, sanitizeSelfSignupRole } from './security';
 
 // Retrieve credentials with priority:
@@ -408,9 +418,15 @@ export function mapSupabaseOrganizerRow(row: any): OrganizerProfile {
       accountNumber: String(row.bank_account_number || ''),
       accountHolder: String(row.bank_account_holder || ''),
       branchCode: row.bank_branch_code ? String(row.bank_branch_code) : undefined,
+      swiftCode: row.bank_swift_code ? String(row.bank_swift_code) : undefined,
+      country: row.bank_country ? String(row.bank_country) : row.country ? String(row.country) : 'ZA',
+      currency: row.bank_currency ? String(row.bank_currency) : undefined,
       accountType: row.bank_account_type ? String(row.bank_account_type) : 'Business Cheque',
       confirmed: Boolean(row.bank_details_confirmed),
       confirmedAt: row.bank_details_confirmed_at ? String(row.bank_details_confirmed_at) : undefined,
+      eftVerificationStatus: (row.eft_verification_status ||
+        (row.bank_details_confirmed ? 'verified' : 'unverified')) as OrganizerProfile['bankDetails']['eftVerificationStatus'],
+      eftAutoSettle: row.eft_auto_settle !== undefined ? Boolean(row.eft_auto_settle) : true,
     },
   };
 }
@@ -682,6 +698,10 @@ export async function upsertOrganizerBankDetailsInSupabase(params: {
   branchCode?: string;
   accountType?: string;
   confirmed: boolean;
+  swiftCode?: string;
+  country?: string;
+  currency?: string;
+  eftAutoSettle?: boolean;
 }): Promise<{ synced: boolean; error?: string; data?: any }> {
   if (!isSupabaseConfigured() || !isValidUuid(params.organizerId)) {
     return { synced: false };
@@ -690,7 +710,7 @@ export async function upsertOrganizerBankDetailsInSupabase(params: {
     const session = await supabaseGetSession();
     if (!session) return { synced: false };
 
-    const { data, error } = await supabase.rpc('upsert_organizer_bank_details', {
+    const extendedPayload = {
       p_organizer_id: params.organizerId,
       p_bank_name: params.bankName.trim(),
       p_account_holder: params.accountHolder.trim(),
@@ -699,7 +719,29 @@ export async function upsertOrganizerBankDetailsInSupabase(params: {
       p_branch_code: params.branchCode?.trim() || null,
       p_account_type: params.accountType || 'Business Cheque',
       p_confirmed: params.confirmed,
-    });
+      p_swift_code: params.swiftCode?.trim().toUpperCase() || null,
+      p_country: params.country?.trim().toUpperCase() || 'ZA',
+      p_currency: params.currency?.trim().toUpperCase() || 'ZAR',
+      p_auto_settle: params.eftAutoSettle ?? true,
+    };
+
+    let { data, error } = await supabase.rpc('upsert_organizer_bank_details', extendedPayload);
+
+    // Fallback to classic 8-arg RPC signature if incremental EFT T+4 SQL migration hasn't been executed yet
+    if (error && /could not find the function|upsert_organizer_bank_details/i.test(error.message || '')) {
+      const legacyRetry = await supabase.rpc('upsert_organizer_bank_details', {
+        p_organizer_id: params.organizerId,
+        p_bank_name: params.bankName.trim(),
+        p_account_holder: params.accountHolder.trim(),
+        p_account_number: params.accountNumber.trim(),
+        p_confirm_account_number: params.confirmAccountNumber.trim(),
+        p_branch_code: params.branchCode?.trim() || null,
+        p_account_type: params.accountType || 'Business Cheque',
+        p_confirmed: params.confirmed,
+      });
+      data = legacyRetry.data;
+      error = legacyRetry.error;
+    }
 
     if (error) {
       return { synced: false, error: error.message };
@@ -708,6 +750,122 @@ export async function upsertOrganizerBankDetailsInSupabase(params: {
   } catch (err: any) {
     return { synced: false, error: err?.message || 'Unable to sync bank details with database.' };
   }
+}
+
+/**
+ * Fetches live EFT payout request records for an organizer from Supabase.
+ */
+export async function fetchOrganizerPayoutsFromSupabase(organizerId: string): Promise<PayoutRequest[]> {
+  if (!isSupabaseConfigured() || !isValidUuid(organizerId)) return [];
+  try {
+    const session = await supabaseGetSession();
+    if (!session) return [];
+
+    const { data, error } = await supabase
+      .from('payout_requests')
+      .select('*')
+      .eq('organizer_id', organizerId)
+      .order('requested_at', { ascending: false })
+      .limit(50);
+
+    if (error || !Array.isArray(data)) return [];
+    return data.map((row: any) => {
+      const acc = String(row.destination_account_number || '');
+      const bank = String(row.destination_bank_name || 'Bank');
+      const masked = acc.length >= 4 ? `${bank} ••••${acc.slice(-4)}` : bank;
+      const refSuffix = row.transaction_reference ? ` · Ref ${row.transaction_reference}` : '';
+      return {
+        id: String(row.id),
+        organizerId: String(row.organizer_id),
+        amountMinor: Number(row.amount_minor || 0),
+        currency: String(row.currency || 'ZAR'),
+        status: (row.status || 'pending') as PayoutRequest['status'],
+        requestedAt: String(row.requested_at || row.created_at || new Date().toISOString()),
+        processedAt: row.processed_at ? String(row.processed_at) : undefined,
+        destinationAccount: `${masked}${refSuffix}`,
+        payoutRail: row.payout_rail ? (row.payout_rail as PayoutRequest['payoutRail']) : 'eft',
+        eftProvider: row.eft_provider ? String(row.eft_provider) : undefined,
+        transactionReference: row.transaction_reference ? String(row.transaction_reference) : undefined,
+        settlementUnlockAt: row.settlement_unlock_at ? String(row.settlement_unlock_at) : undefined,
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Fetches live double-entry GAAP ledger entries for an organizer from Supabase.
+ */
+export async function fetchOrganizerLedgerFromSupabase(organizerId: string): Promise<LedgerEntry[]> {
+  if (!isSupabaseConfigured() || !isValidUuid(organizerId)) return [];
+  try {
+    const session = await supabaseGetSession();
+    if (!session) return [];
+
+    const { data, error } = await supabase
+      .from('ledger_entries')
+      .select('*')
+      .eq('organizer_id', organizerId)
+      .order('created_at', { ascending: false })
+      .limit(200);
+
+    if (error || !Array.isArray(data)) return [];
+    return data.map((row: any) => ({
+      id: String(row.id),
+      orderId: row.order_id ? String(row.order_id) : undefined,
+      eventId: row.event_id ? String(row.event_id) : undefined,
+      organizerId: String(row.organizer_id),
+      type: (row.type || 'organizer_payable') as LedgerEntry['type'],
+      debitMinor: Number(row.debit_minor || 0),
+      creditMinor: Number(row.credit_minor || 0),
+      currency: String(row.currency || 'ZAR'),
+      description: String(row.description || ''),
+      timestamp: String(row.created_at || new Date().toISOString()),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Subscribes to real-time Postgres changes across payouts, GAAP ledger, events, and organizer bank settings.
+ */
+export function subscribeToOrganizerEftRealtime(
+  organizerId: string,
+  onEvent: (table: 'payout_requests' | 'ledger_entries' | 'events' | 'organizer_profiles') => void
+): () => void {
+  if (!isSupabaseConfigured() || !isValidUuid(organizerId)) {
+    return () => {};
+  }
+
+  const channel = supabase
+    .channel(`nexora-eft-live-${organizerId}`)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'payout_requests', filter: `organizer_id=eq.${organizerId}` },
+      () => onEvent('payout_requests')
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'ledger_entries', filter: `organizer_id=eq.${organizerId}` },
+      () => onEvent('ledger_entries')
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'events', filter: `organizer_id=eq.${organizerId}` },
+      () => onEvent('events')
+    )
+    .on(
+      'postgres_changes',
+      { event: 'UPDATE', schema: 'public', table: 'organizer_profiles', filter: `id=eq.${organizerId}` },
+      () => onEvent('organizer_profiles')
+    )
+    .subscribe();
+
+  return () => {
+    supabase.removeChannel(channel).catch(() => {});
+  };
 }
 
 /**
@@ -998,7 +1156,7 @@ function mapSupabaseOrderRow(row: any): Order {
     currency: String(row.currency || 'ZAR'),
     paymentStatus: (row.payment_status || 'created') as Order['paymentStatus'],
     paymentMethod: String(row.payment_method || ''),
-    paymentProvider: (row.payment_provider || 'paystack') as Order['paymentProvider'],
+    paymentProvider: (row.payment_provider || 'stripe_card') as Order['paymentProvider'],
     transactionReference: String(row.transaction_reference || ''),
     promoCodeApplied: row.promo_code_applied || undefined,
     creditsRedeemedTokens: Number(row.credits_redeemed_tokens || 0),
@@ -1156,23 +1314,14 @@ export async function finalizeOrderPaymentInSupabase(params: {
     }
 
     const dbProvider =
-      params.paymentProvider === 'sandbox' ? 'paystack' : params.paymentProvider;
+      params.paymentProvider === 'sandbox' ? 'stripe_card' : params.paymentProvider;
     const paymentRail =
-      params.paymentProvider === 'ozow'
-        ? 'ozow'
-        : params.paymentProvider === 'mpesa'
-          ? 'momo'
-          : params.paymentProvider === 'nexora_credits' || params.order.totalMinor === 0
-            ? 'free'
-            : 'card';
-    const momoChannel =
       params.paymentProvider === 'mpesa'
-        ? 'M-Pesa'
-        : params.paymentMethod.includes('MTN MoMo')
-          ? 'MTN MoMo'
-          : params.paymentMethod.includes('Airtel Money')
-            ? 'Airtel Money'
-            : null;
+        ? 'momo'
+        : params.paymentProvider === 'nexora_credits' || params.order.totalMinor === 0
+          ? 'free'
+          : 'card';
+    const momoChannel = params.paymentProvider === 'mpesa' ? 'M-Pesa' : null;
 
     const { data, error } = await supabase.rpc('finalize_order_payment', {
       p_order_id: params.order.id,

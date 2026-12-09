@@ -8,7 +8,7 @@ export const SUPPORTED_COUNTRIES: Record<string, CountryConfig> = {
     currencySymbol: 'R',
     flag: 'ZA',
     enabled: true,
-    supportedGateways: ['paystack', 'ozow', 'stripe_card'],
+    supportedGateways: ['stripe_card', 'mpesa'],
     defaultCommissionRate: 0.05, // 5%
   },
   KE: {
@@ -18,7 +18,7 @@ export const SUPPORTED_COUNTRIES: Record<string, CountryConfig> = {
     currencySymbol: 'KSh',
     flag: 'KE',
     enabled: true,
-    supportedGateways: ['mpesa', 'flutterwave', 'stripe_card'],
+    supportedGateways: ['mpesa', 'stripe_card'],
     defaultCommissionRate: 0.05,
   },
   NG: {
@@ -28,7 +28,7 @@ export const SUPPORTED_COUNTRIES: Record<string, CountryConfig> = {
     currencySymbol: '₦',
     flag: 'NG',
     enabled: true,
-    supportedGateways: ['paystack', 'flutterwave', 'stripe_card'],
+    supportedGateways: ['stripe_card', 'mpesa'],
     defaultCommissionRate: 0.05,
   },
   GH: {
@@ -38,7 +38,7 @@ export const SUPPORTED_COUNTRIES: Record<string, CountryConfig> = {
     currencySymbol: 'GH₵',
     flag: 'GH',
     enabled: true,
-    supportedGateways: ['flutterwave', 'paystack', 'stripe_card'],
+    supportedGateways: ['stripe_card', 'mpesa'],
     defaultCommissionRate: 0.05,
   },
   RW: {
@@ -48,7 +48,7 @@ export const SUPPORTED_COUNTRIES: Record<string, CountryConfig> = {
     currencySymbol: 'FRw',
     flag: 'RW',
     enabled: true,
-    supportedGateways: ['flutterwave', 'stripe_card'],
+    supportedGateways: ['stripe_card', 'mpesa'],
     defaultCommissionRate: 0.05,
   },
   US: {

@@ -87,7 +87,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [selectedPriority, setSelectedPriority] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [selectedProviderId, setSelectedProviderId] = useState<string>('paystack');
+  const [selectedProviderId, setSelectedProviderId] = useState<string>('stripe');
 
   // Interactive End-to-End Workflow Simulator State
   const [selectedWorkflow, setSelectedWorkflow] = useState<'A' | 'B' | 'C' | 'D' | 'E'>('A');
@@ -98,7 +98,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
   const [inspectedLayer, setInspectedLayer] = useState<string>('integration_layer');
 
   // Live MCP & Sandbox Test State
-  const [sandboxProvider, setSandboxProvider] = useState<string>('paystack');
+  const [sandboxProvider, setSandboxProvider] = useState<string>('stripe');
   const [sandboxAction, setSandboxAction] = useState<string>('verify_payment_intent');
   const [sandboxRunning, setSandboxRunning] = useState<boolean>(false);
   const [sandboxLogs, setSandboxLogs] = useState<string[]>([
@@ -110,8 +110,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
   // Circuit Breakers state that can be toggled
   const [circuitBreakers, setCircuitBreakers] = useState<Record<string, 'closed' | 'half-open' | 'open'>>({
     stripe: 'closed',
-    paystack: 'closed',
-    flutterwave: 'closed',
+    mpesa_daraja: 'closed',
     sendgrid: 'closed',
     twilio: 'closed',
     whatsapp: 'closed',
@@ -123,33 +122,15 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
 
   // Providers database with all specifications from user brief
   const providers: ThirdPartyProvider[] = useMemo(() => [
-    // 1. Payments and ticket checkout (P1)
-    {
-      id: 'paystack',
-      name: 'Paystack (Stripe Company)',
-      category: 'payments',
-      priority: 'P1',
-      status: 'operational',
-      description: 'Primary African payment gateway handling credit/debit cards, bank EFTs, QR, and local mobile money with automated instant settlement.',
-      capabilities: ['Card Payments', '3D Secure 2.0', 'Split Payments', 'Signed Webhooks', 'Mobile Money', 'Refund API'],
-      supportedRegions: ['South Africa', 'Nigeria', 'Ghana', 'Kenya'],
-      supportedCurrencies: ['ZAR', 'NGN', 'GHS', 'KES', 'USD'],
-      latencyMs: 142,
-      circuitBreaker: circuitBreakers.paystack || 'closed',
-      webhookSupported: true,
-      authType: 'API Key / Secret',
-      rateLimitPerMin: 1200,
-      monthlyVolume: '48,290 Transactions',
-      integrationFlowSummary: 'Nexora checkout → Paystack Pop / API → Signed HMAC Webhook → Nexora verify_payment → Issue cryptographic ticket → Send confirmation'
-    },
+    // 1. Payments and ticket checkout (P1) — Stripe & M-Pesa only
     {
       id: 'stripe',
       name: 'Stripe International',
       category: 'payments',
       priority: 'P1',
       status: 'operational',
-      description: 'Global payment processing engine powering diaspora card purchases, Payment Intents, multi-currency conversion, and organizer marketplace payouts.',
-      capabilities: ['Payment Intents', 'Radar Fraud Screening', 'Apple Pay / Google Pay', 'Marketplace Connect Payouts', 'Automated Dispute Handling'],
+      description: 'Global payment processing engine powering Visa/Mastercard Checkout sessions, Payment Intents, and Connect organizer payouts.',
+      capabilities: ['Hosted 3DS Checkout', 'Radar Fraud Screening', 'Apple Pay / Google Pay', 'Marketplace Connect Payouts', 'Signed Webhooks'],
       supportedRegions: ['South Africa', 'Global / International Diaspora', 'UK', 'EU', 'US'],
       supportedCurrencies: ['USD', 'EUR', 'GBP', 'ZAR'],
       latencyMs: 185,
@@ -158,43 +139,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       authType: 'API Key / Secret',
       rateLimitPerMin: 1800,
       monthlyVolume: '26,400 Transactions',
-      integrationFlowSummary: 'Nexora checkout → Stripe PaymentIntent → 3D Secure → Webhook payment_intent.succeeded → Escrow ledger credit → Ticket release'
-    },
-    {
-      id: 'flutterwave',
-      name: 'Flutterwave',
-      category: 'payments',
-      priority: 'P1',
-      status: 'operational',
-      description: 'Cross-border Pan-African payment infrastructure covering 30+ African countries with localized USSD, Barter, M-Pesa, and bank transfer options.',
-      capabilities: ['Cross-Border Clearing', 'USSD Payments', 'Mobile Money Rails', 'Virtual Cards', 'Direct Bank Transfers'],
-      supportedRegions: ['Nigeria', 'Kenya', 'Ghana', 'Rwanda', 'Uganda', 'South Africa'],
-      supportedCurrencies: ['NGN', 'KES', 'GHS', 'RWF', 'UGX', 'ZAR', 'USD'],
-      latencyMs: 210,
-      circuitBreaker: circuitBreakers.flutterwave || 'closed',
-      webhookSupported: true,
-      authType: 'HMAC Webhook',
-      rateLimitPerMin: 900,
-      monthlyVolume: '19,820 Transactions',
-      integrationFlowSummary: 'Nexora checkout → Flutterwave standard redirect → Webhook verification → Currency conversion hedge → Ticket release'
-    },
-    {
-      id: 'paypal',
-      name: 'PayPal Commerce',
-      category: 'payments',
-      priority: 'P1',
-      status: 'operational',
-      description: 'International wallet checkout option enabling diaspora attendees across Europe, North America, and Asia to purchase African event tickets.',
-      capabilities: ['PayPal Wallet', 'Pay Later', 'Automated Currency Conversion', 'Buyer & Seller Protection'],
-      supportedRegions: ['Global Diaspora', 'South Africa', 'Kenya (Select)'],
-      supportedCurrencies: ['USD', 'EUR', 'GBP', 'CAD', 'AUD'],
-      latencyMs: 310,
-      circuitBreaker: 'closed',
-      webhookSupported: true,
-      authType: 'OAuth 2.0 PKCE',
-      rateLimitPerMin: 600,
-      monthlyVolume: '6,150 Transactions',
-      integrationFlowSummary: 'Nexora checkout → PayPal capture endpoint → Webhook IPN / REST → Ledger allocation → Ticket release'
+      integrationFlowSummary: 'Nexora checkout → Stripe Checkout Session → 3D Secure → Webhook checkout.session.completed → Escrow ledger credit → Ticket release'
     },
     {
       id: 'mpesa_daraja',
@@ -202,35 +147,17 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       category: 'payments',
       priority: 'P1',
       status: 'operational',
-      description: 'Direct STK Push mobile money rail in East Africa, enabling sub-second PIN prompt on attendee phones with instant settlement confirmation.',
-      capabilities: ['Lipa Na M-Pesa Online (STK Push)', 'C2B Instant Notifications', 'Reversal API', 'Account Balance Query'],
+      description: 'Direct STK Push mobile money rail and B2C payout disbursement in East Africa with instant handset PIN authorization.',
+      capabilities: ['Lipa Na M-Pesa Online (STK Push)', 'B2C Organizer Payouts', 'Callback Verification', 'Reversal API'],
       supportedRegions: ['Kenya', 'Tanzania', 'Regional Roaming'],
       supportedCurrencies: ['KES'],
       latencyMs: 98,
-      circuitBreaker: 'closed',
+      circuitBreaker: circuitBreakers.mpesa_daraja || 'closed',
       webhookSupported: true,
       authType: 'OAuth 2.0 PKCE',
       rateLimitPerMin: 3000,
       monthlyVolume: '31,400 Transactions',
       integrationFlowSummary: 'Attendee enters Safaricom number → STK Push modal on handset → User enters PIN → Daraja Callback Webhook → Ticket issuance'
-    },
-    {
-      id: 'ozow_eft',
-      name: 'Ozow Instant EFT',
-      category: 'payments',
-      priority: 'P1',
-      status: 'operational',
-      description: 'Zero-chargeback direct automated bank debit in South Africa with instant settlement clearing across all major domestic commercial banks.',
-      capabilities: ['Instant EFT', 'Zero Chargeback Risk', 'Automated Bank Reconciliation', 'Real-Time Clearing'],
-      supportedRegions: ['South Africa'],
-      supportedCurrencies: ['ZAR'],
-      latencyMs: 115,
-      circuitBreaker: 'closed',
-      webhookSupported: true,
-      authType: 'API Key / Secret',
-      rateLimitPerMin: 800,
-      monthlyVolume: '14,200 Transactions',
-      integrationFlowSummary: 'Attendee selects bank → Bank biometric / MFA confirmation → Instant EFT notification → Nexora Account 1010 debit → Ticket release'
     },
 
     // 2. Email, SMS and messaging (P1)
@@ -684,11 +611,11 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
           step: 2,
           name: 'Smart Payment Provider Routing',
           actor: 'Nexora Integration Router',
-          desc: 'Nexora inspects attendee IP, country (South Africa), and currency (ZAR). Selects Paystack as primary rail with Ozow Instant EFT fallback.',
+          desc: 'Nexora inspects event currency and customer choice, routing card settlements to Stripe 3DS or KES mobile money to M-Pesa Daraja.',
           payload: {
             routingEngine: 'Nexora Smart Gateway Dispatcher',
-            selectedProvider: 'Paystack',
-            fallbackProvider: 'Ozow Instant EFT',
+            selectedProvider: 'Stripe',
+            fallbackProvider: 'M-Pesa Daraja 2.0',
             orderAmountMinor: 90000,
             currency: 'ZAR'
           }
@@ -696,23 +623,23 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
         {
           step: 3,
           name: 'Payment Authorization & 3D Secure',
-          actor: 'Paystack / Card Network',
-          desc: 'Attendee completes card biometric / 3D Secure challenge. Paystack returns payment intent status: "processing".',
+          actor: 'Stripe / Card Network',
+          desc: 'Attendee completes card biometric / 3D Secure challenge on Stripe Checkout. Stripe returns Checkout Session status: "open".',
           payload: {
-            paymentIntentId: 'pi_paystack_9812491',
+            paymentIntentId: 'cs_live_9812491',
             status: 'processing',
             channel: 'card_3ds2',
-            interchangeRate: '1.9% + R1.50'
+            interchangeRate: '2.9% + $0.30'
           }
         },
         {
           step: 4,
-          name: 'Signed HMAC Webhook Ingestion',
-          actor: 'Paystack → Nexora Integration Layer',
-          desc: 'Paystack dispatches signed webhook "charge.success". Nexora verifies HMAC-SHA512 signature and checks idempotency key against duplicate replays.',
+          name: 'Signed Webhook Ingestion',
+          actor: 'Stripe → Nexora Integration Layer',
+          desc: 'Stripe dispatches signed webhook "checkout.session.completed". Nexora verifies HMAC-SHA256 stripe-signature header and checks idempotency key.',
           payload: {
-            event: 'charge.success',
-            signature: 'sha512=9f82ab...c124',
+            event: 'checkout.session.completed',
+            signature: 't=1734000000,v1=9f82ab...c124',
             verified: true,
             idempotencyKey: 'idemp_txn_481920',
             replayDefensePassed: true
@@ -894,8 +821,8 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
         {
           step: 3,
           name: 'Provider Reversal API Call',
-          actor: 'Nexora Integration Layer → Stripe/Paystack',
-          desc: 'Nexora issues POST /refunds with idempotent header. Upstream payment provider authorizes reversal to original card / mobile money wallet.',
+          actor: 'Nexora Integration Layer → Stripe / M-Pesa',
+          desc: 'Nexora issues POST /refunds with idempotent header. Upstream payment provider authorizes reversal to original card or M-Pesa wallet.',
           payload: {
             provider: 'Stripe',
             refundId: 're_stripe_918204',
@@ -1222,7 +1149,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
                 <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs font-mono">
                   <div className="p-3 rounded-xl bg-black/40 border border-white/10">
                     <div className="font-bold text-amber-400 mb-1">Provider Adapters</div>
-                    <div className="text-[11px] opacity-70">Unified REST & gRPC abstraction over Stripe, Paystack, SendGrid, Twilio, etc.</div>
+                    <div className="text-[11px] opacity-70">Unified REST & gRPC abstraction over Stripe, M-Pesa, SendGrid, Twilio, etc.</div>
                   </div>
                   <div className="p-3 rounded-xl bg-black/40 border border-white/10">
                     <div className="font-bold text-purple-400 mb-1">Webhook Processing</div>
@@ -1273,7 +1200,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
                     </div>
                     <p className="text-[11px] opacity-60">Payments, Orders, Inventory, Dynamic Tiers, Escrow & Refunds</p>
                     <div className="text-[10px] text-white/50 pt-1 border-t border-white/5">
-                      Stripe • Paystack • Flutterwave • PayPal • M-Pesa • Ozow
+                      Stripe • M-Pesa
                     </div>
                   </div>
 
@@ -1382,7 +1309,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
                     • <strong>Idempotency Engine:</strong> All incoming webhooks are validated with an HMAC key, salted with timestamp nonces, and deduplicated against a 7-day memory store to prevent duplicate ticket minting.
                   </p>
                   <p>
-                    • <strong>Circuit Breakers:</strong> If an upstream API returns consecutive 5xx errors or exceeds 2500ms latency, the breaker trips to OPEN, instantly redirecting requests to the fallback adapter (e.g. from Paystack to Ozow or SendGrid to Amazon SES).
+                    • <strong>Circuit Breakers:</strong> If an upstream API returns consecutive 5xx errors or exceeds 2500ms latency, the breaker trips to OPEN, isolating failures and protecting checkout availability across Stripe, M-Pesa, and SendGrid adapters.
                   </p>
                 </div>
               )}
@@ -1917,8 +1844,8 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
                         isDark ? 'bg-black/60 border-white/10 text-white' : 'bg-white border-black/10 text-black'
                       }`}
                     >
-                      <option value="paystack">Paystack Payments Adapter</option>
-                      <option value="stripe">Stripe Connect Adapter</option>
+                      <option value="stripe">Stripe Connect &amp; Checkout Adapter</option>
+                      <option value="mpesa_daraja">M-Pesa Daraja 2.0 Adapter</option>
                       <option value="sendgrid">SendGrid Email Adapter</option>
                       <option value="twilio">Twilio SMS Adapter</option>
                       <option value="whatsapp">WhatsApp Business Platform</option>

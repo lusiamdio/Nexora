@@ -117,7 +117,7 @@ export interface Order {
   currency: string;
   paymentStatus: 'created' | 'pending' | 'processing' | 'succeeded' | 'failed' | 'refunded';
   paymentMethod: string;
-  paymentProvider: 'paystack' | 'flutterwave' | 'mpesa' | 'ozow' | 'stripe_card' | 'nexora_credits' | 'sandbox';
+  paymentProvider: 'stripe_card' | 'mpesa' | 'nexora_credits' | 'sandbox';
   transactionReference: string;
   promoCodeApplied?: string;
   creditsRedeemedTokens?: number;
@@ -321,9 +321,14 @@ export interface OrganizerProfile {
     accountNumber: string;
     accountHolder: string;
     branchCode?: string;
+    swiftCode?: string;
+    country?: string;
+    currency?: string;
     accountType?: string;
     confirmed?: boolean;
     confirmedAt?: string;
+    eftVerificationStatus?: 'unverified' | 'verified' | 'requires_action';
+    eftAutoSettle?: boolean;
   };
   integrations?: ThirdPartyIntegration[];
   customWebhooks?: CustomWebhookEndpoint[];
@@ -334,10 +339,14 @@ export interface PayoutRequest {
   organizerId: string;
   amountMinor: number;
   currency: string;
-  status: 'pending' | 'approved' | 'processed' | 'rejected';
+  status: 'pending' | 'approved' | 'processing' | 'processed' | 'completed' | 'rejected';
   requestedAt: string;
   processedAt?: string;
   destinationAccount: string;
+  payoutRail?: 'eft' | 'stripe_connect' | 'mpesa_b2c';
+  eftProvider?: string;
+  transactionReference?: string;
+  settlementUnlockAt?: string;
 }
 
 export interface CountryConfig {
@@ -347,7 +356,7 @@ export interface CountryConfig {
   currencySymbol: string;
   flag: string;
   enabled: boolean;
-  supportedGateways: Array<'paystack' | 'flutterwave' | 'mpesa' | 'ozow' | 'stripe_card'>;
+  supportedGateways: Array<'stripe_card' | 'mpesa'>;
   defaultCommissionRate: number;
 }
 
@@ -370,7 +379,7 @@ export interface CountryLaunchGate {
 
 export interface WebhookLog {
   id: string;
-  provider: 'paystack' | 'flutterwave' | 'mpesa' | 'ozow' | 'stripe_card';
+  provider: 'stripe_card' | 'mpesa';
   eventId: string;
   eventSignature: string;
   status: 'verified' | 'signature_mismatch' | 'replayed_duplicate' | 'processed';

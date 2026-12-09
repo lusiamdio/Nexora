@@ -57,7 +57,8 @@ import {
   ExternalLink,
   ChevronDown,
   Wallet,
-  Lock
+  Lock,
+  RefreshCw
 } from 'lucide-react';
 import { 
   Event, 
@@ -91,12 +92,24 @@ import { EditEventPage } from './EditEventPage';
 import { OrganizerProfilePage } from './OrganizerProfilePage';
 import { EditOrganizerProfileModal } from './EditOrganizerProfileModal';
 import { IntegrationsManager } from './IntegrationsManager';
+import { QuicketSyncPanel } from './QuicketSyncPanel';
 import { BankDetailsSection } from './BankDetailsSection';
 import { OrganizerCreditTokensPanel } from './OrganizerCreditTokensPanel';
 import { TokenizationStats } from './TokenizationStats';
 import { WaitlistReclamationDrawer } from '../admin/WaitlistReclamationDrawer';
 import { CashlessTerminalModal } from '../cashless/CashlessTerminalModal';
-import { requestOrganizerPayoutInSupabase } from '../../lib/supabase';
+import {
+  fetchOrganizerLedgerFromSupabase,
+  fetchOrganizerPayoutsFromSupabase,
+  requestOrganizerPayoutInSupabase,
+  subscribeToOrganizerEftRealtime,
+} from '../../lib/supabase';
+import {
+  disburseOrganizerPayout,
+  EftSettlementStatusResponse,
+  fetchEftSettlementStatus,
+  triggerEftSettlementSweep,
+} from '../../lib/payments';
 
 interface OrganizerPortalProps {
   currentUser?: AuthUser | null;
@@ -124,6 +137,8 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
   const [walletError, setWalletError] = useState<string | null>(null);
   const [walletRefreshTick, setWalletRefreshTick] = useState(0);
   const [isWithdrawing, setIsWithdrawing] = useState(false);
+  const [isSyncingEft, setIsSyncingEft] = useState(false);
+  const [eftGatewayStatus, setEftGatewayStatus] = useState<EftSettlementStatusResponse | null>(null);
 
   // Theme Switching
   const [isDarkTheme, setIsDarkTheme] = useState<boolean>(() => {
@@ -219,11 +234,62 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
 
   const currentOrg = organizers.find(o => o.id === selectedOrgId) || organizers[0];
   const currentOrgId = currentOrg?.id || '';
+
+  useEffect(() => {
+    let active = true;
+    void fetchEftSettlementStatus().then(status => {
+      if (active && status) {
+        setEftGatewayStatus(status);
+      }
+    });
+    const timer = window.setInterval(() => {
+      setWalletRefreshTick(t => t + 1);
+    }, 30_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!currentOrgId) return;
+    let active = true;
+
+    const refreshFromSupabase = async () => {
+      const [remotePayouts, remoteLedger] = await Promise.all([
+        fetchOrganizerPayoutsFromSupabase(currentOrgId),
+        fetchOrganizerLedgerFromSupabase(currentOrgId),
+      ]);
+      if (!active) return;
+      store.syncRemoteWalletData(currentOrgId, remotePayouts, remoteLedger);
+      setOrganizers([...store.getOrganizers()]);
+      setWalletRefreshTick(t => t + 1);
+    };
+
+    void refreshFromSupabase();
+
+    const unsubscribe = subscribeToOrganizerEftRealtime(currentOrgId, table => {
+      if (table === 'organizer_profiles' || table === 'events') {
+        void store.hydrateCatalogFromSupabase().then(hydrated => {
+          if (active && hydrated) {
+            setOrganizers([...store.getOrganizers()]);
+          }
+        });
+      }
+      void refreshFromSupabase();
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [currentOrgId]);
+
   const allEvents = currentOrg
     ? store.getPlatformEvents().filter(e => e.organizer.id === currentOrg.id)
     : [];
   const allTickets = store.getTickets().filter(t => allEvents.some(e => e.id === t.eventId));
-  const orgBalance = currentOrgId
+  const orgBalance = currentOrgId && walletRefreshTick >= 0
     ? store.getOrganizerBalance(currentOrgId)
     : {
         grossMinor: 0,
@@ -232,6 +298,8 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
         refundsReversedMinor: 0,
         walletBalanceMinor: 0,
         escrowLockedMinor: 0,
+        clearingT4Minor: 0,
+        upcomingEscrowMinor: 0,
         availablePayoutMinor: 0,
         eventHoldings: [],
       };
@@ -240,8 +308,41 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
   const withdrawalEligibility = currentOrgId && walletRefreshTick >= 0
     ? store.getOrganizerWithdrawalEligibility(currentOrgId)
     : null;
-  const walletCurrency = orgBalance.eventHoldings[0]?.currency || allEvents[0]?.currency || 'ZAR';
+  const walletCurrency =
+    currentOrg?.bankDetails?.currency ||
+    orgBalance.eventHoldings[0]?.currency ||
+    allEvents[0]?.currency ||
+    'ZAR';
   const walletIsZeroDecimal = walletCurrency === 'RWF';
+
+  const handleSyncT4Settlements = async () => {
+    if (!currentOrgId || isSyncingEft) return;
+    setIsSyncingEft(true);
+    setWalletError(null);
+    try {
+      const [statusRes, sweepRes, remotePayouts, remoteLedger] = await Promise.all([
+        fetchEftSettlementStatus(),
+        triggerEftSettlementSweep({ organizerId: currentOrgId, currency: walletCurrency }),
+        fetchOrganizerPayoutsFromSupabase(currentOrgId),
+        fetchOrganizerLedgerFromSupabase(currentOrgId),
+      ]);
+      if (statusRes) setEftGatewayStatus(statusRes);
+      store.syncRemoteWalletData(currentOrgId, remotePayouts, remoteLedger);
+      setOrganizers([...store.getOrganizers()]);
+      setWalletRefreshTick(t => t + 1);
+      if (sweepRes.ok) {
+        const clearedCount = sweepRes.clearedEvents?.length || 0;
+        const clearingCount = sweepRes.clearingT4Events?.length || 0;
+        showNotification(
+          `T+4 EFT schedule synced · ${clearedCount} event(s) cleared, ${clearingCount} in T+4 banking clearing.`
+        );
+      } else {
+        showNotification('Synced latest wallet & EFT settlement records.');
+      }
+    } finally {
+      setIsSyncingEft(false);
+    }
+  };
 
   const handleWithdrawFromWallet = async (amountMinorOverride?: number) => {
     if (!currentOrgId || isWithdrawing) return;
@@ -255,15 +356,19 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
       showNotification(msg);
       return;
     }
-    if (!eligibility.hasPassedEvent) {
-      const msg = eligibility.lockedReason || 'Withdrawals unlock only after the event end date has passed.';
+    if (!eligibility.hasClearedEvent) {
+      const msg =
+        eligibility.lockedReason ||
+        'EFT payouts unlock 4 business days (Mon–Fri) after the event end date has passed.';
       setWalletError(msg);
       playAudioFeedback('error');
       showNotification(msg);
       return;
     }
     if (!eligibility.hasUnlockedFunds || eligibility.availablePayoutMinor <= 0) {
-      const msg = eligibility.lockedReason || 'No unlocked post-event wallet funds available to withdraw yet.';
+      const msg =
+        eligibility.lockedReason ||
+        'No T+4 business-day cleared wallet funds available for EFT transfer yet.';
       setWalletError(msg);
       playAudioFeedback('error');
       showNotification(msg);
@@ -287,12 +392,12 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
           : Math.round((rawMajor || 0) * 100);
 
     if (!Number.isInteger(amountMinor) || amountMinor <= 0) {
-      setWalletError('Enter a valid withdrawal amount greater than zero.');
+      setWalletError('Enter a valid EFT withdrawal amount greater than zero.');
       playAudioFeedback('error');
       return;
     }
     if (amountMinor > eligibility.availablePayoutMinor) {
-      setWalletError('Requested withdrawal exceeds your unlocked post-event Nexora Wallet balance.');
+      setWalletError('Requested EFT amount exceeds your T+4 cleared Nexora Wallet balance.');
       playAudioFeedback('error');
       return;
     }
@@ -307,14 +412,69 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
       }
 
       const req = store.requestPayout(currentOrgId, amountMinor, walletCurrency);
+      const organizerBank =
+        store.getOrganizer(currentOrgId)?.bankDetails || currentOrg?.bankDetails;
+      const payoutRequestId =
+        remoteRes.data && typeof remoteRes.data === 'object' && 'id' in remoteRes.data
+          ? String((remoteRes.data as { id?: string }).id || '')
+          : undefined;
+      const clearedEndDates = orgBalance.eventHoldings
+        .filter(h => h.isClearedForEft && h.endDate)
+        .map(h => h.endDate);
+
+      if (organizerBank?.bankName && organizerBank?.accountNumber) {
+        const disburseRes = await disburseOrganizerPayout({
+          organizerId: currentOrgId,
+          payoutRequestId,
+          amountMinor,
+          currency: walletCurrency,
+          bankName: organizerBank.bankName,
+          accountNumber: organizerBank.accountNumber,
+          accountHolder: organizerBank.accountHolder || currentOrg?.name || 'Organizer',
+          branchCode: organizerBank.branchCode,
+          swiftCode: organizerBank.swiftCode,
+          country: organizerBank.country,
+          accountType: organizerBank.accountType,
+          eventEndDates: clearedEndDates,
+        });
+
+        if (disburseRes.disbursed) {
+          store.markPayoutStatus(req.id, 'processed', disburseRes.transferReference);
+          showNotification(
+            `Real-time EFT initiated (${disburseRes.provider?.toUpperCase()}) for ${formatCurrency(
+              req.amountMinor,
+              req.currency
+            )} · Ref ${disburseRes.transferReference}.`
+          );
+        } else if (disburseRes.code === 'EFT_T4_HOLD_ACTIVE') {
+          setWalletError(
+            disburseRes.error ||
+              'Server enforced 4 business-day post-event EFT hold. Payout queued for release after T+4 clearing.'
+          );
+        } else if (disburseRes.code === 'PAYOUT_PSP_NOT_CONFIGURED') {
+          showNotification(
+            `EFT payout ${formatCurrency(
+              req.amountMinor,
+              req.currency
+            )} queued for settlement. Add WISE_API_TOKEN / WISE_PROFILE_ID, STRIPE_SECRET_KEY, or M-Pesa B2C secrets in Settings > Secrets for live bank dispatch.`
+          );
+        } else {
+          setWalletError(
+            disburseRes.error ||
+              'EFT request recorded, but automated bank transfer returned a gateway error.'
+          );
+        }
+      } else {
+        showNotification(
+          `EFT payout ${formatCurrency(req.amountMinor, req.currency)} queued to ${req.destinationAccount}.`
+        );
+      }
+
       setWithdrawAmountInput('');
       setWalletRefreshTick(t => t + 1);
       playAudioFeedback('success');
-      showNotification(
-        `Withdrew ${formatCurrency(req.amountMinor, req.currency)} to ${req.destinationAccount}.`
-      );
     } catch (err: any) {
-      setWalletError(err?.message || 'Unable to process withdrawal.');
+      setWalletError(err?.message || 'Unable to process EFT withdrawal.');
       playAudioFeedback('error');
     } finally {
       setIsWithdrawing(false);
@@ -510,7 +670,7 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
 
     const finRes = await store.finalizeOrderPaymentAsync(
       res.order.id,
-      'paystack',
+      'stripe_card',
       'Box Office Complimentary Issuance'
     );
 
@@ -1194,7 +1354,7 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                       Publish a New Pan-African Event
                     </h2>
                     <p className={`text-xs ${isDarkTheme ? 'text-[#9CA3AF]' : 'text-[#6B7280]'}`}>
-                      End-to-end studio with live previews, multi-currency ticketing, and Instant EFT / Mobile Money settlement.
+                      End-to-end studio with live previews, multi-currency ticketing, and Stripe / M-Pesa settlement.
                     </p>
                   </div>
 
@@ -1331,10 +1491,10 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                     <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
                     <div className="space-y-1">
                       <h3 className="text-sm font-bold">
-                        Add & Confirm Your Bank Account to Receive Ticket Payments
+                        Add &amp; Verify Your EFT Bank Account to Receive Ticket Payments
                       </h3>
                       <p className="text-xs opacity-80">
-                        Organizers must add and confirm a payout bank account before receiving paid ticket settlements or withdrawing Nexora Wallet funds after events end. You can change your banking details anytime.
+                        Organizers must connect and verify a settlement bank account to receive ticket settlements from NEXORA via EFT 4 business days after each event ends.
                       </p>
                     </div>
                   </div>
@@ -1413,56 +1573,56 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                   </div>
                   <span className="text-[11px] text-[#6B7280] block font-mono">
                     {withdrawalEligibility?.canWithdraw
-                      ? `${formatCurrency(orgBalance.availablePayoutMinor, walletCurrency)} unlocked to withdraw`
-                      : withdrawalEligibility?.hasPassedEvent
-                        ? 'Event date passed · Manage wallet →'
-                        : 'Held until event date passes · Manage →'}
+                      ? `${formatCurrency(orgBalance.availablePayoutMinor, walletCurrency)} cleared for EFT`
+                      : withdrawalEligibility?.clearingEventsCount
+                        ? `Clearing (T+4 bd) · Manage wallet →`
+                        : 'EFT unlocks T+4 bd post-event →'}
                   </span>
                 </div>
 
               </div>
 
-              {/* Nexora Wallet Event-Date Withdrawal Gate */}
+              {/* Nexora Wallet T+4 Business-Day EFT Settlement Gate */}
               <div className={`p-6 rounded-2xl ring-1 flex flex-col lg:flex-row lg:items-center justify-between gap-5 ${
                 isDarkTheme ? 'bg-[#111827] ring-white/10' : 'bg-white ring-black/10'
               }`}>
                 <div className="space-y-2 min-w-0">
                   <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
                     <Wallet className="w-4 h-4 text-emerald-500 shrink-0" />
-                    <span className="font-bold">Nexora Wallet Payout Status</span>
+                    <span className="font-bold">Nexora T+4 Business-Day EFT Status</span>
                     <span className="text-[#6B7280]">·</span>
                     {withdrawalEligibility?.canWithdraw ? (
                       <span className="text-emerald-500 font-bold">
-                        Event Date Passed · Unlocked for Withdrawal
+                        T+4 Banking Days Cleared · Ready for EFT Transfer
                       </span>
                     ) : (
                       <span className="text-amber-500 font-bold">
                         {!hasConfirmedBank
-                          ? 'Bank Confirmation Required'
-                          : !withdrawalEligibility?.hasPassedEvent
-                            ? 'Locked Until Event Date Passes'
-                            : 'Awaiting Unlocked Proceeds'}
+                          ? 'EFT Bank Verification Required'
+                          : withdrawalEligibility?.hasPassedEvent
+                            ? 'In 4-Business-Day Post-Event EFT Clearing'
+                            : 'Escrowed Until 4 Business Days After Event'}
                       </span>
                     )}
                   </div>
 
                   <p className={`text-xs leading-relaxed ${isDarkTheme ? 'text-[#9CA3AF]' : 'text-[#6B7280]'}`}>
                     {withdrawalEligibility?.canWithdraw
-                      ? `${formatCurrency(orgBalance.availablePayoutMinor, walletCurrency)} from ${withdrawalEligibility.completedFundedEventsCount} completed event(s) is ready to transfer to ${currentOrg.bankDetails.bankName} (••••${currentOrg.bankDetails.accountNumber.slice(-4)}).`
-                      : withdrawalEligibility?.lockedReason || 'Wallet funds remain held safely until your event date passes.'}
+                      ? `${formatCurrency(orgBalance.availablePayoutMinor, walletCurrency)} from ${withdrawalEligibility.completedFundedEventsCount} T+4 cleared event(s) is ready for EFT transfer to ${currentOrg.bankDetails.bankName} (••••${currentOrg.bankDetails.accountNumber.slice(-4)}).`
+                      : withdrawalEligibility?.lockedReason || 'Ticket proceeds clear for EFT transfer 4 business days (Mon–Fri) after each event ends.'}
                   </p>
 
                   <div className="flex flex-wrap items-center gap-4 text-[11px] font-mono tabular-nums text-[#6B7280]">
                     <span>
-                      Held: <strong className={isDarkTheme ? 'text-white' : 'text-black'}>{formatCurrency(orgBalance.escrowLockedMinor, walletCurrency)}</strong>
+                      T+4 Clearing: <strong className="text-amber-500">{formatCurrency(orgBalance.clearingT4Minor, walletCurrency)}</strong>
                     </span>
                     <span>·</span>
                     <span>
-                      Withdrawable: <strong className="text-emerald-500">{formatCurrency(orgBalance.availablePayoutMinor, walletCurrency)}</strong>
+                      Event Escrow: <strong className={isDarkTheme ? 'text-white' : 'text-black'}>{formatCurrency(orgBalance.upcomingEscrowMinor, walletCurrency)}</strong>
                     </span>
                     <span>·</span>
                     <span>
-                      Completed Events: <strong className={isDarkTheme ? 'text-white' : 'text-black'}>{withdrawalEligibility?.completedFundedEventsCount || 0}</strong>
+                      Cleared for EFT: <strong className="text-emerald-500">{formatCurrency(orgBalance.availablePayoutMinor, walletCurrency)}</strong>
                     </span>
                   </div>
                 </div>
@@ -1475,7 +1635,7 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                       isDarkTheme ? 'bg-[#1F2937] hover:bg-[#374151] text-white' : 'bg-neutral-100 hover:bg-neutral-200 text-black'
                     }`}
                   >
-                    {hasConfirmedBank ? 'Bank Details' : 'Confirm Bank Details'}
+                    {hasConfirmedBank ? 'EFT Bank Details' : 'Verify Bank Details'}
                   </button>
                   <button
                     type="button"
@@ -1484,17 +1644,17 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                       isDarkTheme ? 'bg-white/10 hover:bg-white/20 text-white' : 'bg-white hover:bg-neutral-100 text-black ring-1 ring-black/15'
                     }`}
                   >
-                    View Wallet
+                    T+4 Schedule
                   </button>
                   <button
                     type="button"
                     disabled={!withdrawalEligibility?.canWithdraw || isWithdrawing}
                     onClick={() => handleWithdrawFromWallet(orgBalance.availablePayoutMinor)}
-                    title={withdrawalEligibility?.lockedReason || 'Withdraw unlocked post-event funds'}
+                    title={withdrawalEligibility?.lockedReason || 'Initiate real-time EFT transfer'}
                     className="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-bold text-xs inline-flex items-center gap-2 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
                   >
                     {withdrawalEligibility?.canWithdraw ? <Wallet className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
-                    <span>{isWithdrawing ? 'Withdrawing...' : 'Withdraw'}</span>
+                    <span>{isWithdrawing ? 'Transferring...' : 'Transfer EFT'}</span>
                   </button>
                 </div>
               </div>
@@ -1804,6 +1964,19 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                       </button>
                     ))}
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveSection('integrations')}
+                    className={`px-3.5 py-2 font-bold text-xs rounded-lg flex items-center gap-1.5 cursor-pointer border ${
+                      isDarkTheme
+                        ? 'bg-[#1F2937] border-[#374151] text-white hover:bg-[#374151]'
+                        : 'bg-[#F8F7F4] border-[#D1D5DB] text-black hover:bg-neutral-200'
+                    }`}
+                  >
+                    <Globe className="w-3.5 h-3.5 text-[#F6A623]" />
+                    <span>Quicket Sync</span>
+                  </button>
 
                   <button
                     onClick={() => {
@@ -2820,7 +2993,7 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                     </div>
 
                     <div className="text-[11px] text-[#9CA3AF]">
-                      Supports direct Paystack, M-Pesa, and Ozow checkout within an isolated iFrame container.
+                      Supports direct Stripe and M-Pesa checkout within an isolated iFrame container.
                     </div>
                   </div>
 
@@ -2920,22 +3093,69 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
             <div className="space-y-6 animate-fade-in">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
-                  <h2 className="text-xl font-black tracking-tight">Organizer Nexora Wallet</h2>
+                  <h2 className="text-xl font-black tracking-tight">Organizer Nexora Wallet &amp; T+4 EFT</h2>
                   <p className={`text-xs ${isDarkTheme ? 'text-[#9CA3AF]' : 'text-[#6B7280]'}`}>
-                    Ticket proceeds settle immediately into your Nexora Wallet and unlock for bank withdrawal once each event ends.
+                    Stripe &amp; M-Pesa ticket proceeds credit your Nexora Wallet immediately and clear for real-time EFT bank transfer 4 business days (Mon–Fri) after each event ends.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleExportCSV('ledger')}
-                  className={`px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-2 cursor-pointer ${
-                    isDarkTheme ? 'bg-[#1F2937] text-white hover:bg-[#374151]' : 'bg-neutral-100 text-black hover:bg-neutral-200'
-                  }`}
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Export Ledger (.CSV)</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isSyncingEft}
+                    onClick={() => void handleSyncT4Settlements()}
+                    className={`px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-2 cursor-pointer disabled:opacity-50 ${
+                      isDarkTheme ? 'bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25' : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                    }`}
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isSyncingEft ? 'animate-spin' : ''}`} />
+                    <span>{isSyncingEft ? 'Syncing T+4...' : 'Sync T+4 EFT Schedule'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportCSV('ledger')}
+                    className={`px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-2 cursor-pointer ${
+                      isDarkTheme ? 'bg-[#1F2937] text-white hover:bg-[#374151]' : 'bg-neutral-100 text-black hover:bg-neutral-200'
+                    }`}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Export Ledger (.CSV)</span>
+                  </button>
+                </div>
               </div>
+
+              {/* Live Server EFT Clearing Gateway Banner */}
+              {eftGatewayStatus && (
+                <div className={`px-4 py-3 rounded-xl text-xs flex flex-wrap items-center justify-between gap-3 ${
+                  isDarkTheme ? 'bg-[#111827] ring-1 ring-white/10' : 'bg-white ring-1 ring-black/10'
+                }`}>
+                  <div className="flex flex-wrap items-center gap-2 font-mono">
+                    <span className={`w-2 h-2 rounded-full ${
+                      eftGatewayStatus.eft.wiseConfigured ||
+                      eftGatewayStatus.eft.stripeConfigured ||
+                      eftGatewayStatus.eft.mpesaB2cConfigured
+                        ? 'bg-emerald-500 animate-pulse'
+                        : 'bg-amber-500'
+                    }`} />
+                    <span className="font-bold">Live EFT Settlement Engine:</span>
+                    <span className="text-[#6B7280]">
+                      Rule: T+{eftGatewayStatus.settlementBusinessDays} Business Days Post-Event
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                    <span className={eftGatewayStatus.eft.wiseConfigured ? 'text-emerald-500 font-bold' : 'text-[#6B7280]'}>
+                      Wise EFT: {eftGatewayStatus.eft.wiseConfigured ? 'LIVE' : 'Standby'}
+                    </span>
+                    <span className="text-[#6B7280]">·</span>
+                    <span className={eftGatewayStatus.eft.stripeConfigured ? 'text-emerald-500 font-bold' : 'text-[#6B7280]'}>
+                      Stripe Connect: {eftGatewayStatus.eft.stripeConfigured ? 'LIVE' : 'Standby'}
+                    </span>
+                    <span className="text-[#6B7280]">·</span>
+                    <span className={eftGatewayStatus.eft.mpesaB2cConfigured ? 'text-emerald-500 font-bold' : 'text-[#6B7280]'}>
+                      M-Pesa B2C: {eftGatewayStatus.eft.mpesaB2cConfigured ? 'LIVE' : 'Standby'}
+                    </span>
+                  </div>
+                </div>
+              )}
 
               {/* Wallet KPI Cards */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -2944,34 +3164,36 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                   <div className="text-2xl font-black font-mono tabular-nums">
                     {formatCurrency(orgBalance.walletBalanceMinor, walletCurrency)}
                   </div>
-                  <span className="text-[11px] font-mono text-emerald-500 block">Credited on ticket purchase</span>
+                  <span className="text-[11px] font-mono text-emerald-500 block">Real-time ledger balance</span>
                 </div>
 
                 <div className={`p-5 rounded-2xl space-y-1.5 ${isDarkTheme ? 'bg-[#111827] ring-1 ring-white/10' : 'bg-white ring-1 ring-black/10'}`}>
                   <span className="text-xs text-[#6B7280] flex items-center justify-between">
-                    <span>Held Until Event Ends</span>
+                    <span>Held in Escrow &amp; T+4 Clearing</span>
                     <Lock className="w-3.5 h-3.5 text-amber-500" />
                   </span>
                   <div className="text-2xl font-black font-mono tabular-nums text-amber-500">
                     {formatCurrency(orgBalance.escrowLockedMinor, walletCurrency)}
                   </div>
-                  <span className="text-[11px] font-mono text-[#6B7280] block">Active & upcoming event escrow</span>
+                  <span className="text-[11px] font-mono text-[#6B7280] block">
+                    {formatCurrency(orgBalance.clearingT4Minor, walletCurrency)} clearing T+4 · {formatCurrency(orgBalance.upcomingEscrowMinor, walletCurrency)} upcoming
+                  </span>
                 </div>
 
                 <div className={`p-5 rounded-2xl space-y-1.5 ${isDarkTheme ? 'bg-[#111827] ring-1 ring-white/10' : 'bg-white ring-1 ring-black/10'}`}>
-                  <span className="text-xs text-[#6B7280] block">Available to Withdraw</span>
+                  <span className="text-xs text-[#6B7280] block">Cleared for EFT Payout</span>
                   <div className="text-2xl font-black font-mono tabular-nums text-emerald-500">
                     {formatCurrency(orgBalance.availablePayoutMinor, walletCurrency)}
                   </div>
-                  <span className="text-[11px] font-mono text-[#6B7280] block">Unlocked from completed events</span>
+                  <span className="text-[11px] font-mono text-[#6B7280] block">Cleared 4 business days post-event</span>
                 </div>
 
                 <div className={`p-5 rounded-2xl space-y-1.5 ${isDarkTheme ? 'bg-[#111827] ring-1 ring-white/10' : 'bg-white ring-1 ring-black/10'}`}>
-                  <span className="text-xs text-[#6B7280] block">Withdrawn to Bank</span>
+                  <span className="text-xs text-[#6B7280] block">Disbursed via EFT</span>
                   <div className="text-2xl font-black font-mono tabular-nums">
                     {formatCurrency(orgBalance.payoutsCompletedMinor, walletCurrency)}
                   </div>
-                  <span className="text-[11px] font-mono text-[#6B7280] block">{orgPayouts.length} completed transfer(s)</span>
+                  <span className="text-[11px] font-mono text-[#6B7280] block">{orgPayouts.length} EFT transfer record(s)</span>
                 </div>
               </div>
 
@@ -2980,9 +3202,9 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                 {/* Withdraw Funds Panel */}
                 <div className={`lg:col-span-5 p-6 rounded-2xl space-y-5 ${isDarkTheme ? 'bg-[#111827] ring-1 ring-white/10' : 'bg-white ring-1 ring-black/10'}`}>
                   <div className="space-y-1">
-                    <h3 className="text-base font-bold">Withdraw to Bank Account</h3>
+                    <h3 className="text-base font-bold">Withdraw via Real-Time EFT</h3>
                     <p className={`text-xs ${isDarkTheme ? 'text-[#9CA3AF]' : 'text-[#6B7280]'}`}>
-                      Withdrawals are permitted only after the associated event has concluded.
+                      Funds unlock for EFT disbursement 4 business days (Mon–Fri) after the event end date.
                     </p>
                   </div>
 
@@ -3008,7 +3230,7 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
                       <label className="text-xs font-mono font-bold text-[#9CA3AF]">
-                        Withdrawal Amount ({walletCurrency})
+                        EFT Amount ({walletCurrency})
                       </label>
                       {withdrawalEligibility?.canWithdraw && orgBalance.availablePayoutMinor > 0 && (
                         <button
@@ -3036,7 +3258,13 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                         setWalletError(null);
                         setWithdrawAmountInput(e.target.value);
                       }}
-                      placeholder={withdrawalEligibility?.canWithdraw ? (walletIsZeroDecimal ? '0' : '0.00') : 'Locked until event date passes'}
+                      placeholder={
+                        withdrawalEligibility?.canWithdraw
+                          ? walletIsZeroDecimal
+                            ? '0'
+                            : '0.00'
+                          : 'Locked until 4 business days post-event'
+                      }
                       className={`w-full px-4 py-3 rounded-xl text-sm font-mono tabular-nums focus:outline-none disabled:opacity-50 ${
                         isDarkTheme ? 'bg-black text-white ring-1 ring-white/15' : 'bg-white text-black ring-1 ring-black/15'
                       }`}
@@ -3062,33 +3290,33 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                     {!hasConfirmedBank ? (
                       <>
                         <AlertTriangle className="w-4 h-4" />
-                        <span>Confirm Bank Account First</span>
+                        <span>Verify EFT Bank Account First</span>
                       </>
-                    ) : !withdrawalEligibility?.hasPassedEvent ? (
+                    ) : !withdrawalEligibility?.hasClearedEvent ? (
                       <>
-                        <Lock className="w-4 h-4" />
-                        <span>Withdraw Locked Until Event Date Passes</span>
+                        <Clock className="w-4 h-4" />
+                        <span>Unlocks 4 Business Days After Event</span>
                       </>
                     ) : !withdrawalEligibility?.hasUnlockedFunds ? (
                       <>
                         <Lock className="w-4 h-4" />
-                        <span>No Unlocked Funds to Withdraw</span>
+                        <span>No T+4 Cleared Funds Yet</span>
                       </>
                     ) : (
                       <>
                         <Wallet className="w-4 h-4" />
-                        <span>{isWithdrawing ? 'Processing Withdrawal...' : 'Withdraw'}</span>
+                        <span>{isWithdrawing ? 'Initiating EFT...' : 'Initiate EFT Payout'}</span>
                       </>
                     )}
                   </button>
                 </div>
 
-                {/* Per-Event Release Schedule & Escrow Breakdown */}
+                {/* Per-Event Release Schedule & T+4 Clearing Breakdown */}
                 <div className={`lg:col-span-7 p-6 rounded-2xl space-y-4 ${isDarkTheme ? 'bg-[#111827] ring-1 ring-white/10' : 'bg-white ring-1 ring-black/10'}`}>
                   <div>
-                    <h3 className="text-base font-bold">Wallet Funds by Event</h3>
+                    <h3 className="text-base font-bold">Live T+4 Business-Day EFT Clearing Schedule</h3>
                     <p className={`text-xs ${isDarkTheme ? 'text-[#9CA3AF]' : 'text-[#6B7280]'}`}>
-                      Each ticket sale immediately credits your Nexora Wallet and automatically unlocks once the event end date passes.
+                      Every completed ticket sale credits your wallet immediately and clears automatically 4 Mon–Fri banking days after the event ends.
                     </p>
                   </div>
 
@@ -3107,7 +3335,15 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                         >
                           <div className="space-y-1 min-w-0">
                             <h4 className="text-sm font-bold truncate">{item.eventTitle}</h4>
-                            <p className={`text-xs font-mono ${item.isCompleted ? 'text-emerald-500' : 'text-amber-500'}`}>
+                            <p
+                              className={`text-xs font-mono ${
+                                item.isClearedForEft
+                                  ? 'text-emerald-500'
+                                  : item.isCompleted
+                                    ? 'text-amber-500'
+                                    : 'text-[#6B7280]'
+                              }`}
+                            >
                               {item.unlockLabel}
                             </p>
                           </div>
@@ -3115,8 +3351,12 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                             <span className="text-base font-black font-mono tabular-nums block">
                               {formatCurrency(item.netWalletMinor, item.currency)}
                             </span>
-                            <span className="text-[11px] font-mono text-[#6B7280]">
-                              {item.isCompleted ? 'Withdrawable' : 'Held in Escrow'}
+                            <span
+                              className={`text-[11px] font-mono ${
+                                item.isClearedForEft ? 'text-emerald-500 font-bold' : 'text-[#6B7280]'
+                              }`}
+                            >
+                              {item.countdownLabel}
                             </span>
                           </div>
                         </div>
@@ -3128,7 +3368,7 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                   {orgPayouts.length > 0 && (
                     <div className="pt-4 space-y-3">
                       <h4 className="text-xs font-mono uppercase tracking-wider text-[#6B7280]">
-                        Recent Bank Withdrawals ({orgPayouts.length})
+                        Real-Time EFT Transfer History ({orgPayouts.length})
                       </h4>
                       <div className="space-y-2">
                         {orgPayouts.map(payout => (
@@ -3141,7 +3381,8 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                             <div>
                               <span className="font-bold block">{payout.destinationAccount}</span>
                               <span className="font-mono text-[11px] text-[#6B7280]">
-                                {new Date(payout.requestedAt).toLocaleDateString()} · {payout.status.toUpperCase()}
+                                {new Date(payout.requestedAt).toLocaleDateString()} · {(payout.eftProvider || payout.payoutRail || 'EFT').toUpperCase()} · {payout.status.toUpperCase()}
+                                {payout.transactionReference ? ` · ${payout.transactionReference}` : ''}
                               </span>
                             </div>
                             <span className="font-mono font-bold tabular-nums text-emerald-500">
@@ -3208,11 +3449,22 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
           {/* 8. THIRD-PARTY PLATFORM INTEGRATIONS                      */}
           {/* ========================================================= */}
           {activeSection === 'integrations' && (
-            <IntegrationsManager
-              organizer={currentOrg}
-              theme={isDarkTheme ? 'dark' : 'light'}
-              onNotification={showNotification}
-            />
+            <div className="space-y-6">
+              <QuicketSyncPanel
+                organizer={currentOrg}
+                isDarkTheme={isDarkTheme}
+                onEventImported={(createdEvt) => {
+                  setOrganizers([...store.getOrganizers()]);
+                  onEventCreated(createdEvt);
+                }}
+                onNotification={showNotification}
+              />
+              <IntegrationsManager
+                organizer={currentOrg}
+                theme={isDarkTheme ? 'dark' : 'light'}
+                onNotification={showNotification}
+              />
+            </div>
           )}
 
           {/* ========================================================= */}

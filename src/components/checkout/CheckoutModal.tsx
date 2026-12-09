@@ -22,6 +22,12 @@ import { Event, Order, Ticket } from '../../types';
 import { store } from '../../lib/store';
 import { formatCurrency, formatEventDate, formatEventTime } from '../../lib/currencies';
 import { sendTicketConfirmationEmail } from '../../lib/supabase';
+import { isSafeHttpsUrl } from '../../lib/security';
+import {
+  initializeGatewayPayment,
+  verifyGatewayPayment,
+  LivePaymentGatewayProvider,
+} from '../../lib/payments';
 
 interface CheckoutModalProps {
   isOpen: boolean;
@@ -58,17 +64,25 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [referralCopied, setReferralCopied] = useState(false);
   const [applyCredits, setApplyCredits] = useState(false);
 
-  // Payment Selection
-  const [paymentProvider, setPaymentProvider] = useState<'paystack' | 'flutterwave' | 'mpesa' | 'ozow'>('paystack');
-  const [momoChannel, setMomoChannel] = useState<'M-Pesa' | 'MTN MoMo' | 'Airtel Money'>('M-Pesa');
+  // Payment Selection (Stripe & M-Pesa only)
+  const [paymentProvider, setPaymentProvider] = useState<'stripe_card' | 'mpesa'>('stripe_card');
   const [mpesaNumber, setMpesaNumber] = useState('');
-  const [cardNumber, setCardNumber] = useState('');
 
   // Active Order & Issued Tickets
   const [order, setOrder] = useState<Order | null>(null);
   const [issuedTickets, setIssuedTickets] = useState<Ticket[]>([]);
   const [qrCodeUrls, setQrCodeUrls] = useState<Record<string, string>>({});
   const [processingStatus, setProcessingStatus] = useState<string>('Initiating cryptographic checkout...');
+  const [pendingGatewayTx, setPendingGatewayTx] = useState<{
+    order: Order;
+    provider: LivePaymentGatewayProvider;
+    methodLabel: string;
+    mode: 'redirect' | 'stk_push';
+    authorizationUrl?: string;
+    gatewayReference?: string;
+    customerMessage?: string;
+  } | null>(null);
+  const [isVerifyingGateway, setIsVerifyingGateway] = useState(false);
 
   // Countdown reservation timer (10 mins)
   const [secondsRemaining, setSecondsRemaining] = useState(600);
@@ -164,48 +178,16 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }
   };
 
-  // Step 2 -> Step 3 & 4: Execute Payment & Idempotent Ticket Issuance
-  const handleExecutePayment = async () => {
-    if (!order) return;
-    setCheckoutError(null);
-    setStep(3);
-
-    // Multi-stage realistic settlement transition
-    setProcessingStatus('Connecting to payment clearing network...');
-    await new Promise(r => setTimeout(r, 600));
-
-    if (paymentProvider === 'mpesa' || paymentProvider === 'flutterwave') {
-      setProcessingStatus(`Sending ${momoChannel} payment prompt to ${mpesaNumber || phone}...`);
-      await new Promise(r => setTimeout(r, 800));
-    } else if (paymentProvider === 'ozow') {
-      setProcessingStatus('Verifying Instant EFT bank authorization...');
-      await new Promise(r => setTimeout(r, 800));
-    } else {
-      setProcessingStatus('Verifying 3D-Secure transaction authorization...');
-      await new Promise(r => setTimeout(r, 700));
-    }
-
+  const finalizeVerifiedModalOrder = async (
+    reservedOrder: Order,
+    provider: Order['paymentProvider'],
+    methodLabel: string
+  ) => {
     setProcessingStatus('Crediting Organizer Nexora Wallet & issuing cryptographic passes...');
-    await new Promise(r => setTimeout(r, 700));
-
-    // Authoritative backend call in store + Supabase
-    const isCreditOnlyOrder = order.totalMinor === 0 && (order.creditsRedeemedTokens || 0) > 0;
-    const finalizeRes = await store.finalizeOrderPaymentAsync(
-      order.id,
-      isCreditOnlyOrder ? 'nexora_credits' : paymentProvider,
-      isCreditOnlyOrder
-        ? `NXR Cashless Credits (${(order.creditsRedeemedTokens || 0).toLocaleString()} NXR)`
-        : paymentProvider === 'mpesa'
-          ? 'M-Pesa'
-          : paymentProvider === 'flutterwave'
-            ? momoChannel
-            : paymentProvider === 'ozow'
-              ? 'Instant EFT'
-              : 'Bank Card'
-    );
+    const finalizeRes = await store.finalizeOrderPaymentAsync(reservedOrder.id, provider, methodLabel);
 
     if (finalizeRes.success && finalizeRes.tickets.length > 0) {
-      const finalOrder = finalizeRes.order || order;
+      const finalOrder = finalizeRes.order || reservedOrder;
       setOrder(finalOrder);
       setIssuedTickets(finalizeRes.tickets);
       onTicketsIssued(finalizeRes.tickets);
@@ -222,7 +204,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         })),
       });
 
-      // Generate Data URLs for QR codes
       const urls: Record<string, string> = {};
       for (const t of finalizeRes.tickets) {
         try {
@@ -236,8 +217,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         }
       }
       setQrCodeUrls(urls);
+      setPendingGatewayTx(null);
 
-      // Trigger Confetti Celebration!
       try {
         confetti({
           particleCount: 80,
@@ -249,9 +230,123 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
       setStep(4);
     } else {
+      setPendingGatewayTx(null);
       setCheckoutError(finalizeRes.error || 'Payment could not be completed. Please review your details and retry.');
       setStep(2);
     }
+  };
+
+  const handleVerifyModalGateway = async (silent = false) => {
+    if (!pendingGatewayTx || isVerifyingGateway) return;
+    setIsVerifyingGateway(true);
+    try {
+      const verifyRes = await verifyGatewayPayment({
+        provider: pendingGatewayTx.provider,
+        orderReference: pendingGatewayTx.order.orderReference,
+        gatewayReference: pendingGatewayTx.gatewayReference,
+        amountMinor: pendingGatewayTx.order.totalMinor,
+        currency: pendingGatewayTx.order.currency,
+      });
+      if (verifyRes.verified) {
+        await finalizeVerifiedModalOrder(
+          pendingGatewayTx.order,
+          pendingGatewayTx.provider,
+          verifyRes.gatewayReference
+            ? `${pendingGatewayTx.methodLabel} · Ref ${verifyRes.gatewayReference}`
+            : pendingGatewayTx.methodLabel
+        );
+      } else if (verifyRes.status === 'failed') {
+        setPendingGatewayTx(null);
+        setCheckoutError(verifyRes.message || 'Gateway declined this transaction.');
+        setStep(2);
+      } else if (!silent) {
+        setCheckoutError(verifyRes.message || 'Awaiting gateway payment confirmation.');
+      }
+    } finally {
+      setIsVerifyingGateway(false);
+    }
+  };
+
+  useEffect(() => {
+    if (step !== 3 || !pendingGatewayTx) return;
+    let attempts = 0;
+    const timer = window.setInterval(() => {
+      attempts += 1;
+      if (attempts > 45) {
+        window.clearInterval(timer);
+        return;
+      }
+      void handleVerifyModalGateway(true);
+    }, 4500);
+    return () => window.clearInterval(timer);
+  }, [step, pendingGatewayTx]);
+
+  // Step 2 -> Step 3 & 4: Execute Live Gateway Authorization & Ticket Issuance
+  const handleExecutePayment = async () => {
+    if (!order) return;
+    setCheckoutError(null);
+    setStep(3);
+
+    const isCreditOnlyOrder = order.totalMinor === 0;
+    const isCreditsApplied = order.totalMinor === 0 && (order.creditsRedeemedTokens || 0) > 0;
+    const resolvedProvider: Order['paymentProvider'] = isCreditsApplied ? 'nexora_credits' : paymentProvider;
+    const resolvedMethod = isCreditsApplied
+      ? `NXR Cashless Credits (${(order.creditsRedeemedTokens || 0).toLocaleString()} NXR)`
+      : isCreditOnlyOrder
+        ? 'Complimentary Admission'
+        : paymentProvider === 'mpesa'
+          ? `M-Pesa · ${(mpesaNumber || phone).trim()}`
+          : 'Bank Card (Stripe 3DS)';
+
+    if (isCreditOnlyOrder) {
+      await finalizeVerifiedModalOrder(order, resolvedProvider, resolvedMethod);
+      return;
+    }
+
+    if (paymentProvider === 'mpesa') {
+      const cleaned = (mpesaNumber || phone).replace(/\D/g, '');
+      if (cleaned.length < 9) {
+        setCheckoutError('Enter a valid M-Pesa mobile number (e.g. +254 712 345 678).');
+        setStep(2);
+        return;
+      }
+    }
+
+    setProcessingStatus(`Initializing ${paymentProvider === 'stripe_card' ? 'Stripe' : 'M-Pesa'} settlement session...`);
+    const gatewayProvider = paymentProvider as LivePaymentGatewayProvider;
+    const initRes = await initializeGatewayPayment({
+      provider: gatewayProvider,
+      orderReference: order.orderReference,
+      orderId: order.id,
+      email: order.customerEmail,
+      customerName: order.customerName,
+      phone: (mpesaNumber || phone).trim(),
+      eventTitle: event.title,
+      amountMinor: order.totalMinor,
+      currency: order.currency,
+      callbackUrl: `${window.location.origin}/checkout`,
+    });
+
+    if (!initRes.initialized) {
+      setCheckoutError(initRes.error || 'Payment gateway secret key is not configured for this rail.');
+      setStep(2);
+      return;
+    }
+
+    setProcessingStatus(
+      initRes.mode === 'stk_push'
+        ? initRes.customerMessage || `Approve the M-Pesa PIN prompt on ${mpesaNumber || phone}.`
+        : 'Authorize card payment in the secure Stripe window, then click Verify below.'
+    );
+    setPendingGatewayTx({
+      order,
+      provider: gatewayProvider,
+      methodLabel: resolvedMethod,
+      mode: initRes.mode || 'redirect',
+      authorizationUrl: initRes.authorizationUrl,
+      gatewayReference: initRes.gatewayReference,
+      customerMessage: initRes.customerMessage,
+    });
   };
 
   return (
@@ -496,114 +591,70 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 </p>
               </div>
 
-              {/* Payment Methods Options */}
+              {/* Payment Methods Options (Stripe & M-Pesa only) */}
               <div className="space-y-2.5">
-                
-                {/* Instant EFT */}
+
+                {/* Stripe Global Cards */}
                 <label className={`flex items-start gap-3 p-3.5 rounded-xl border cursor-pointer transition-colors ${
-                  paymentProvider === 'ozow' ? 'bg-[#F8F7F4] border-[#F6A623]' : 'border-[#E5E7EB]'
+                  paymentProvider === 'stripe_card' ? 'bg-[#F8F7F4] border-[#F6A623]' : 'border-[#E5E7EB]'
                 }`}>
                   <input
                     type="radio"
                     name="paymentProvider"
-                    checked={paymentProvider === 'ozow'}
-                    onChange={() => setPaymentProvider('ozow')}
+                    checked={paymentProvider === 'stripe_card'}
+                    onChange={() => setPaymentProvider('stripe_card')}
                     className="mt-1 text-[#F6A623] focus:ring-[#F6A623]"
                   />
                   <div className="flex-1">
                     <div className="flex items-center gap-2">
-                      <span className="text-sm font-bold text-[#111827]">Instant EFT</span>
+                      <CreditCard className="w-4 h-4 text-[#F6A623]" />
+                      <span className="text-sm font-bold text-[#111827]">Stripe (Visa, Mastercard & Global Cards)</span>
                     </div>
                     <p className="text-xs text-[#6B7280] mt-0.5">
-                      FNB, Standard Bank, Capitec, Nedbank, Absa direct account settlement.
+                      Hosted 3D-Secure 2.0 Stripe Checkout with tokenized card authorization.
                     </p>
                   </div>
                 </label>
 
-                {/* Mobile Money (M-Pesa, MTN MoMo, Airtel Money) */}
+                {/* M-Pesa Mobile Money */}
                 <div className={`p-3.5 rounded-xl border transition-colors ${
-                  paymentProvider === 'mpesa' || paymentProvider === 'flutterwave' ? 'bg-[#F8F7F4] border-[#F6A623]' : 'border-[#E5E7EB]'
+                  paymentProvider === 'mpesa' ? 'bg-[#F8F7F4] border-[#F6A623]' : 'border-[#E5E7EB]'
                 }`}>
                   <label className="flex items-start gap-3 cursor-pointer">
                     <input
                       type="radio"
                       name="paymentProvider"
-                      checked={paymentProvider === 'mpesa' || paymentProvider === 'flutterwave'}
-                      onChange={() => {
-                        setMomoChannel('M-Pesa');
-                        setPaymentProvider('mpesa');
-                      }}
+                      checked={paymentProvider === 'mpesa'}
+                      onChange={() => setPaymentProvider('mpesa')}
                       className="mt-1 text-[#F6A623] focus:ring-[#F6A623]"
                     />
                     <div className="flex-1">
                       <div className="flex items-center gap-2">
                         <Smartphone className="w-4 h-4 text-emerald-600" />
-                        <span className="text-sm font-bold text-[#111827]">Mobile Money</span>
+                        <span className="text-sm font-bold text-[#111827]">M-Pesa Mobile Money</span>
                       </div>
                       <p className="text-xs text-[#6B7280] mt-0.5">
-                        M-Pesa, MTN MoMo & Airtel Money mobile wallet authorization.
+                        Direct Safaricom M-Pesa Express STK Push prompt to your handset.
                       </p>
                     </div>
                   </label>
-                  {(paymentProvider === 'mpesa' || paymentProvider === 'flutterwave') && (
-                    <div className="mt-3 pl-7 space-y-2.5">
-                      <div className="flex flex-wrap gap-2">
-                        {(['M-Pesa', 'MTN MoMo', 'Airtel Money'] as const).map(ch => (
-                          <button
-                            key={ch}
-                            type="button"
-                            onClick={() => {
-                              setMomoChannel(ch);
-                              setPaymentProvider(ch === 'M-Pesa' ? 'mpesa' : 'flutterwave');
-                            }}
-                            className={`px-3 py-1 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
-                              momoChannel === ch
-                                ? 'bg-[#111827] text-white'
-                                : 'bg-white border border-[#D1D5DB] text-[#374151]'
-                            }`}
-                          >
-                            {ch}
-                          </button>
-                        ))}
-                      </div>
+                  {paymentProvider === 'mpesa' && (
+                    <div className="mt-3 pl-7 space-y-2">
                       <div>
                         <label className="block text-[11px] font-medium text-[#4B5563] mb-1">
-                          {momoChannel} Mobile Number
+                          M-Pesa Mobile Number
                         </label>
                         <input
                           type="tel"
                           value={mpesaNumber}
                           onChange={e => setMpesaNumber(e.target.value)}
-                          placeholder={momoChannel === 'M-Pesa' ? '+254 712 345 678' : '+233 24 000 0000'}
+                          placeholder="+254 712 345 678"
                           className="w-full max-w-xs px-3 py-1.5 text-xs bg-white border border-[#D1D5DB] rounded font-mono"
                         />
                       </div>
                     </div>
                   )}
                 </div>
-
-                {/* International Cards & Paystack / Flutterwave */}
-                <label className={`flex items-start gap-3 p-3.5 rounded-xl border cursor-pointer transition-colors ${
-                  paymentProvider === 'paystack' ? 'bg-[#F8F7F4] border-[#F6A623]' : 'border-[#E5E7EB]'
-                }`}>
-                  <input
-                    type="radio"
-                    name="paymentProvider"
-                    checked={paymentProvider === 'paystack'}
-                    onChange={() => setPaymentProvider('paystack')}
-                    className="mt-1 text-[#F6A623] focus:ring-[#F6A623]"
-                  />
-                  <div className="flex-1">
-                    <div className="flex items-center gap-2">
-                      <CreditCard className="w-4 h-4 text-[#F6A623]" />
-                      <span className="text-sm font-bold text-[#111827]">Visa, Mastercard & Verve</span>
-                      <span className="text-xs text-[#9CA3AF]">Pan-African & Global</span>
-                    </div>
-                    <p className="text-xs text-[#6B7280] mt-0.5">
-                      Secured by 3D-Secure 2.0 with tokenized gateway processing.
-                    </p>
-                  </div>
-                </label>
 
               </div>
 
@@ -638,15 +689,53 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             </div>
           )}
 
-          {/* STEP 3: Multi-Stage Processing State */}
+          {/* STEP 3: Live Gateway Authorization & Verification */}
           {step === 3 && (
-            <div className="py-12 flex flex-col items-center justify-center text-center space-y-4">
-              <div className="w-14 h-14 border-4 border-[#F6A623]/20 border-t-[#F6A623] rounded-full animate-spin" />
+            <div className="py-8 flex flex-col items-center justify-center text-center space-y-5">
+              <div className="w-12 h-12 border-4 border-[#F6A623]/20 border-t-[#F6A623] rounded-full animate-spin" />
               <div className="space-y-1">
-                <h4 className="text-base font-bold text-[#111827]">Processing Transaction</h4>
+                <h4 className="text-base font-bold text-[#111827]">
+                  {pendingGatewayTx ? 'Complete Gateway Authorization' : 'Processing Transaction'}
+                </h4>
                 <p className="text-xs text-[#6B7280] max-w-sm">{processingStatus}</p>
               </div>
-              <div className="text-[11px] text-[#9CA3AF] font-mono pt-4">
+              {pendingGatewayTx && (
+                <div className="w-full max-w-sm space-y-2.5 pt-2">
+                  {pendingGatewayTx.authorizationUrl && isSafeHttpsUrl(pendingGatewayTx.authorizationUrl) && (
+                    <a
+                      href={pendingGatewayTx.authorizationUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full py-2.5 px-4 bg-[#111827] hover:bg-[#1F2937] text-white text-xs font-bold rounded-lg flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <Lock className="w-3.5 h-3.5 text-[#F6A623]" />
+                      <span>Open Secure Payment Page</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={isVerifyingGateway}
+                      onClick={() => void handleVerifyModalGateway(false)}
+                      className="flex-1 py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {isVerifyingGateway ? 'Checking...' : 'Verify & Issue Passes'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingGatewayTx(null);
+                        setStep(2);
+                      }}
+                      className="px-3 py-2.5 border border-[#D1D5DB] text-xs font-semibold rounded-lg text-[#374151] cursor-pointer"
+                    >
+                      Back
+                    </button>
+                  </div>
+                </div>
+              )}
+              <div className="text-[11px] text-[#9CA3AF] font-mono pt-2">
                 Ref: {order?.orderReference} · 256-Bit SSL Transport
               </div>
             </div>

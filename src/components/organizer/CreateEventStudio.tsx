@@ -184,9 +184,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
   // Stage 07: Payments & Payouts
   const initialOrganizerProfile = existingOrganizers.find(o => o.id === selectedOrganizerId) || existingOrganizers[0];
   const [selectedRails, setSelectedRails] = useState<string[]>([
-    'Instant EFT',
-    'Credit / Debit Card (Visa, Mastercard)',
-    'Mobile Money (M-Pesa, MTN MoMo, Airtel Money)',
+    'Credit / Debit Card (Stripe 3DS)',
+    'M-Pesa Mobile Money',
   ]);
   const [payoutBank, setPayoutBank] = useState(initialOrganizerProfile?.bankDetails?.bankName || '');
   const [payoutAccountNumber, setPayoutAccountNumber] = useState(initialOrganizerProfile?.bankDetails?.accountNumber || '');
@@ -2372,9 +2371,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
                 <h3 className="text-sm font-bold text-white">Active Payment Rails for Checkout</h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {[
-                    'Credit / Debit Card (Visa, Mastercard)',
-                    'Instant EFT',
-                    'Mobile Money (M-Pesa, MTN MoMo, Airtel Money)',
+                    'Credit / Debit Card (Stripe 3DS)',
+                    'M-Pesa Mobile Money',
                   ].map(rail => {
                     const isSelected = selectedRails.includes(rail);
                     return (

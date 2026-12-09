@@ -952,7 +952,7 @@ export default function App() {
                       Localized African Payment Rails
                     </h3>
                     <p className={`text-xs leading-relaxed ${isDark ? 'text-white/60' : 'text-black/60'}`}>
-                      Native support for M-Pesa in Kenya, Ozow Instant EFT in South Africa, Paystack and Flutterwave cards across Nigeria and Ghana, plus international credit cards.
+                      Native support for Safaricom M-Pesa STK Push in East Africa and Stripe global card payments across Visa, Mastercard, and Apple Pay.
                     </p>
                   </div>
 
@@ -1078,8 +1078,8 @@ export default function App() {
                       {
                         idx: 0,
                         title: 'Pan-African Payment Engine',
-                        tag: '14 Currencies • M-Pesa • Instant EFT',
-                        desc: 'Native routing via Paystack, Flutterwave, M-Pesa, Ozow, and Stripe with automatic FX settlement.',
+                        tag: 'Global Cards • M-Pesa STK Push',
+                        desc: 'Native routing via Stripe 3DS and M-Pesa Daraja 2.0 with automatic reconciliation.',
                         icon: CreditCard,
                         stat: '99.98% Auth Rate',
                       },
@@ -1248,12 +1248,10 @@ export default function App() {
                               </p>
                             </div>
 
-                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
                               {[
-                                { rail: 'M-PESA', region: 'Kenya & East Africa', latency: '1.2s' },
-                                { rail: 'OZOW EFT', region: 'South Africa', latency: '0.9s' },
-                                { rail: 'PAYSTACK', region: 'Nigeria & Ghana', latency: '1.1s' },
-                                { rail: 'STRIPE 3D', region: 'Global Cards', latency: '0.7s' },
+                                { rail: 'STRIPE 3DS', region: 'Global Cards & Apple Pay', latency: '0.7s' },
+                                { rail: 'M-PESA EXPRESS', region: 'Kenya & East Africa STK Push', latency: '1.2s' },
                               ].map((r) => (
                                 <div key={r.rail} className={`p-4 rounded-xl border text-center space-y-1 ${
                                   isDark ? 'bg-black/60 border-white/10' : 'bg-white border-black/10'
@@ -1631,7 +1629,7 @@ export default function App() {
                     {[
                       {
                         q: 'How are settlements processed?',
-                        a: 'Event proceeds are tracked into an immutable double-entry ledger in real time. For domestic accounts in South Africa, Kenya, Nigeria, Ghana, and Rwanda, settlements are dispatched on a T+1 schedule (or customizable weekly/monthly batches) straight into your bank account or local treasury. International wire payouts via SWIFT/IBAN are supported for cross-border and UK/EU/US-registered entities.',
+                        a: 'Event proceeds are tracked into an immutable double-entry ledger in real time. Once your event ends, funds clear on a 4-business-day (T+4 Mon–Fri) EFT settlement schedule directly into your verified bank account across South Africa, Kenya, Nigeria, Ghana, Rwanda, UK Faster Payments, EU SEPA IBAN, and US ACH.',
                       },
                       {
                         q: 'What is the standard booking fee?',
@@ -1642,8 +1640,8 @@ export default function App() {
                         a: 'The Guest Ticket Scanner engine features robust edge-caching. Gate attendants download the encrypted attendee manifest before doors open. Scans continue optical verification offline using cryptographic tokens, preventing ticket duplication. As soon as cellular or WiFi connectivity reconnects, check-in records reconcile seamlessly across all gates.',
                       },
                       {
-                        q: 'Which African payment methods are natively supported?',
-                        a: 'Attendees can pay using M-Pesa (Kenya & East Africa), Ozow Instant EFT (South Africa), Paystack / Flutterwave cards (Nigeria, Ghana, Kenya), Airtel Money, MTN Mobile Money, Apple Pay, Google Pay, and international Visa & Mastercard. All transactions settle automatically without forcing users to register third-party wallets.',
+                        q: 'Which payment methods are natively supported?',
+                        a: 'Attendees can pay using M-Pesa (Kenya & East Africa STK Push) or Stripe (international Visa, Mastercard, AMEX, Apple Pay, and Google Pay). All transactions settle automatically without forcing users to register third-party wallets.',
                       },
                       {
                         q: 'Can we configure tiered ticket releases and strict venue capacity caps?',

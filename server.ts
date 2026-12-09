@@ -221,6 +221,12 @@ const aiLimiter = createRateLimiter({
   message: 'AI rate limit exceeded. Please wait a minute before retrying.',
 });
 
+const paymentEftLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 60,
+  message: 'Too many payment or EFT requests. Please wait a moment before retrying.',
+});
+
 const privacyLimiter = createRateLimiter({
   windowMs: 60_000,
   max: 30,
@@ -1422,6 +1428,9 @@ app.get('/supabase_payments_wallet_migration.sql', (_req, res) => {
 app.get('/supabase_missing_backend_migration.sql', (_req, res) => {
   res.sendFile(path.resolve(__dirname, 'supabase_missing_backend_migration.sql'));
 });
+app.get('/supabase_eft_t4_settlement_migration.sql', (_req, res) => {
+  res.sendFile(path.resolve(__dirname, 'supabase_eft_t4_settlement_migration.sql'));
+});
 app.get('/api/supabase/schema', (_req, res) => {
   res.sendFile(path.resolve(__dirname, 'supabase_schema.sql'));
 });
@@ -1436,6 +1445,9 @@ app.get('/api/supabase/payments-wallet-migration', (_req, res) => {
 });
 app.get('/api/supabase/missing-backend-migration', (_req, res) => {
   res.sendFile(path.resolve(__dirname, 'supabase_missing_backend_migration.sql'));
+});
+app.get('/api/supabase/eft-t4-settlement-migration', (_req, res) => {
+  res.sendFile(path.resolve(__dirname, 'supabase_eft_t4_settlement_migration.sql'));
 });
 
 app.get('/api/supabase/status', requireAdminAuth, async (_req, res) => {
@@ -2367,25 +2379,196 @@ function getQuicketConfig(): { apiKey: string; userToken: string; baseUrl: strin
   const userToken = process.env.QUICKET_USER_TOKEN?.trim() || '';
   const rawBaseUrl = (process.env.QUICKET_BASE_URL?.trim() || 'https://api.quicket.co.za').replace(/\/+$/, '');
   const baseUrl = isSafeHttpsUrl(rawBaseUrl) ? rawBaseUrl : 'https://api.quicket.co.za';
-  if (!apiKey) return null;
+  if (!apiKey && !userToken) return null;
   return { apiKey, userToken, baseUrl };
+}
+
+async function verifySupabaseUserJwt(jwt: string): Promise<{ userId: string; email: string } | null> {
+  const { url, anonKey } = getActiveSupabaseEnv();
+  if (!anonKey || !isSafeHttpsUrl(url)) return null;
+  try {
+    const userRes = await fetch(`${url}/auth/v1/user`, {
+      headers: {
+        apikey: anonKey,
+        Authorization: `Bearer ${jwt}`,
+      },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!userRes.ok) return null;
+    const data = (await userRes.json().catch(() => null)) as { id?: string; email?: string } | null;
+    if (!data?.id) return null;
+    return { userId: data.id, email: data.email || '' };
+  } catch {
+    return null;
+  }
+}
+
+async function authorizeAdminOrSupabaseUser(req: Request, res: Response): Promise<boolean> {
+  const adminToken = extractAdminToken(req);
+  if (adminToken) {
+    if (verifyAdminSessionToken(adminToken)) return true;
+    res.status(403).json({ error: 'Invalid or expired admin session token.' });
+    return false;
+  }
+
+  const authHeader = req.headers.authorization;
+  const bearerJwt =
+    typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!bearerJwt) {
+    res.status(401).json({ error: 'Authentication required to access private Quicket account services.' });
+    return false;
+  }
+
+  const verifiedUser = await verifySupabaseUserJwt(bearerJwt);
+  if (!verifiedUser) {
+    res.status(403).json({ error: 'Invalid or expired session credentials for Quicket services.' });
+    return false;
+  }
+  return true;
+}
+
+async function executeQuicketRequest(
+  target: URL,
+  cfg: { apiKey: string; userToken: string; baseUrl: string },
+  options?: { method?: 'GET' | 'POST'; body?: Record<string, unknown>; includeUserToken?: boolean }
+): Promise<{ ok: boolean; status: number; code?: string; payload?: unknown; error?: string }> {
+  const method = options?.method || 'GET';
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'User-Agent': 'NexoraEvents-Gateway/1.0',
+  };
+  if ((options?.includeUserToken ?? true) && cfg.userToken) {
+    headers.usertoken = cfg.userToken;
+  }
+  if (method === 'POST') {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  const response = await fetch(target.toString(), {
+    method,
+    headers,
+    body: method === 'POST' && options?.body ? JSON.stringify(options.body) : undefined,
+    signal: AbortSignal.timeout(12_000),
+  });
+
+  const cfMitigated = response.headers.get('cf-mitigated') || '';
+  const rawText = await response.text().catch(() => '');
+
+  if (response.status === 403 && (cfMitigated.toLowerCase().includes('challenge') || /<html/i.test(rawText))) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'QUICKET_CLOUDFLARE_CHALLENGE',
+      error:
+        'Quicket edge firewall issued a Cloudflare challenge for this server IP. Whitelist server traffic or configure QUICKET_BASE_URL proxy.',
+    };
+  }
+
+  let parsed: any = null;
+  try {
+    parsed = rawText ? JSON.parse(rawText) : {};
+  } catch {
+    parsed = null;
+  }
+
+  if (!response.ok) {
+    const upstreamMsg =
+      (parsed && typeof parsed === 'object' && (parsed.error || parsed.message || parsed.Message)) ||
+      `Quicket API returned status ${response.status}.`;
+    return {
+      ok: false,
+      status: response.status === 404 ? 404 : response.status === 401 || response.status === 403 ? response.status : 502,
+      error: String(upstreamMsg),
+    };
+  }
+
+  return { ok: true, status: 200, payload: parsed ?? {} };
 }
 
 app.get('/api/quicket/status', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const rawBaseUrl = (process.env.QUICKET_BASE_URL?.trim() || 'https://api.quicket.co.za').replace(/\/+$/, '');
   const baseUrl = isSafeHttpsUrl(rawBaseUrl) ? rawBaseUrl : 'https://api.quicket.co.za';
+  const configured = Boolean(process.env.QUICKET_API_KEY?.trim());
+  const userTokenConfigured = Boolean(process.env.QUICKET_USER_TOKEN?.trim());
   return res.json({
-    configured: Boolean(process.env.QUICKET_API_KEY?.trim()),
-    userTokenConfigured: Boolean(process.env.QUICKET_USER_TOKEN?.trim()),
+    configured,
+    userTokenConfigured,
+    ready: configured && userTokenConfigured,
     baseUrl,
   });
 });
 
-app.get('/api/quicket/events', aiLimiter, async (req, res) => {
+app.get('/api/quicket/me', paymentEftLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!(await authorizeAdminOrSupabaseUser(req, res))) return;
+
   const cfg = getQuicketConfig();
-  if (!cfg) {
+  if (!cfg?.apiKey || !cfg?.userToken) {
+    return res.status(503).json({
+      error: 'QUICKET_API_KEY and QUICKET_USER_TOKEN must be configured on the server.',
+    });
+  }
+
+  try {
+    const target = new URL(`${cfg.baseUrl}/api/users/me`);
+    target.searchParams.set('api_key', cfg.apiKey);
+    const result = await executeQuicketRequest(target, cfg, { includeUserToken: true });
+    if (!result.ok) {
+      return res.status(result.status).json({ code: result.code, error: result.error });
+    }
+    return res.json(result.payload);
+  } catch {
+    console.error('Quicket user profile lookup failed.');
+    return res.status(502).json({ error: 'Failed to reach Quicket user profile service.' });
+  }
+});
+
+app.get('/api/quicket/my-events', paymentEftLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!(await authorizeAdminOrSupabaseUser(req, res))) return;
+
+  const cfg = getQuicketConfig();
+  if (!cfg?.apiKey || !cfg?.userToken) {
+    return res.status(503).json({
+      error: 'QUICKET_API_KEY and QUICKET_USER_TOKEN must be configured on the server.',
+    });
+  }
+
+  const rawPage = Number(req.query?.page);
+  const page = Number.isFinite(rawPage) ? Math.min(Math.max(Math.trunc(rawPage), 1), 100) : 1;
+  const rawPageSize = Number(req.query?.pageSize);
+  const pageSize = Number.isFinite(rawPageSize) ? Math.min(Math.max(Math.trunc(rawPageSize), 1), 50) : 25;
+
+  try {
+    const target = new URL(`${cfg.baseUrl}/api/users/me/events`);
+    target.searchParams.set('api_key', cfg.apiKey);
+    target.searchParams.set('page', String(page));
+    target.searchParams.set('pageSize', String(pageSize));
+    const result = await executeQuicketRequest(target, cfg, { includeUserToken: true });
+    if (!result.ok) {
+      return res.status(result.status).json({ code: result.code, error: result.error });
+    }
+    return res.json(result.payload);
+  } catch {
+    console.error('Quicket user events lookup failed.');
+    return res.status(502).json({ error: 'Failed to fetch organizer events from Quicket.' });
+  }
+});
+
+app.get('/api/quicket/events', paymentEftLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const scope = sanitizeInputString(req.query?.scope, 16);
+  if (scope === 'me') {
+    if (!(await authorizeAdminOrSupabaseUser(req, res))) return;
+  }
+
+  const cfg = getQuicketConfig();
+  if (!cfg?.apiKey) {
     return res.status(503).json({ error: 'QUICKET_API_KEY is not configured on the server.' });
+  }
+  if (scope === 'me' && !cfg.userToken) {
+    return res.status(503).json({ error: 'QUICKET_USER_TOKEN must be configured for personal Quicket events.' });
   }
 
   const rawPage = Number(req.query?.page);
@@ -2395,7 +2578,8 @@ app.get('/api/quicket/events', aiLimiter, async (req, res) => {
   const searchQuery = sanitizeInputString(req.query?.q, 100);
 
   try {
-    const target = new URL(`${cfg.baseUrl}/api/events`);
+    const path = scope === 'me' ? '/api/users/me/events' : '/api/events/all';
+    const target = new URL(`${cfg.baseUrl}${path}`);
     target.searchParams.set('api_key', cfg.apiKey);
     target.searchParams.set('page', String(page));
     target.searchParams.set('pageSize', String(pageSize));
@@ -2403,56 +2587,27 @@ app.get('/api/quicket/events', aiLimiter, async (req, res) => {
       target.searchParams.set('query', searchQuery);
     }
 
-    const response = await fetch(target.toString(), {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!response.ok) {
-      return res.status(502).json({ error: `Quicket API returned status ${response.status}.` });
+    let result = await executeQuicketRequest(target, cfg, { includeUserToken: Boolean(cfg.userToken) });
+    if (!result.ok && scope !== 'me' && result.status === 404) {
+      const fallbackUrl = new URL(`${cfg.baseUrl}/api/events`);
+      fallbackUrl.searchParams.set('api_key', cfg.apiKey);
+      fallbackUrl.searchParams.set('page', String(page));
+      fallbackUrl.searchParams.set('pageSize', String(pageSize));
+      if (searchQuery) fallbackUrl.searchParams.set('query', searchQuery);
+      result = await executeQuicketRequest(fallbackUrl, cfg, { includeUserToken: Boolean(cfg.userToken) });
     }
-    const payload = await response.json();
-    return res.json(payload);
+
+    if (!result.ok) {
+      return res.status(result.status).json({ code: result.code, error: result.error });
+    }
+    return res.json(result.payload);
   } catch {
     console.error('Quicket events lookup failed.');
     return res.status(502).json({ error: 'Failed to fetch events from Quicket API.' });
   }
 });
 
-app.get('/api/quicket/events/:eventId', aiLimiter, async (req, res) => {
-  const eventId = typeof req.params?.eventId === 'string' ? req.params.eventId.trim() : '';
-  if (!/^\d{1,20}$/.test(eventId)) {
-    return res.status(400).json({ error: 'Quicket eventId must be a numeric identifier.' });
-  }
-
-  const cfg = getQuicketConfig();
-  if (!cfg) {
-    return res.status(503).json({ error: 'QUICKET_API_KEY is not configured on the server.' });
-  }
-
-  try {
-    const target = new URL(`${cfg.baseUrl}/api/events/${eventId}`);
-    target.searchParams.set('api_key', cfg.apiKey);
-
-    const response = await fetch(target.toString(), {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!response.ok) {
-      return res.status(response.status === 404 ? 404 : 502).json({
-        error: `Quicket API returned status ${response.status}.`,
-      });
-    }
-    const payload = await response.json();
-    return res.json(payload);
-  } catch {
-    console.error('Quicket event detail lookup failed.');
-    return res.status(502).json({ error: 'Failed to fetch event details from Quicket API.' });
-  }
-});
-
-app.get('/api/quicket/events/:eventId/guests', requireAdminAuth, async (req, res) => {
+app.get('/api/quicket/events/:eventId', paymentEftLimiter, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const eventId = typeof req.params?.eventId === 'string' ? req.params.eventId.trim() : '';
   if (!/^\d{1,20}$/.test(eventId)) {
@@ -2460,32 +2615,1926 @@ app.get('/api/quicket/events/:eventId/guests', requireAdminAuth, async (req, res
   }
 
   const cfg = getQuicketConfig();
-  if (!cfg || !cfg.userToken) {
+  if (!cfg?.apiKey) {
+    return res.status(503).json({ error: 'QUICKET_API_KEY is not configured on the server.' });
+  }
+
+  try {
+    const target = new URL(`${cfg.baseUrl}/api/events/${eventId}`);
+    target.searchParams.set('api_key', cfg.apiKey);
+
+    const result = await executeQuicketRequest(target, cfg, { includeUserToken: Boolean(cfg.userToken) });
+    if (!result.ok) {
+      return res.status(result.status).json({ code: result.code, error: result.error });
+    }
+    return res.json(result.payload);
+  } catch {
+    console.error('Quicket event detail lookup failed.');
+    return res.status(502).json({ error: 'Failed to fetch event details from Quicket API.' });
+  }
+});
+
+app.get('/api/quicket/events/:eventId/guests', paymentEftLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!(await authorizeAdminOrSupabaseUser(req, res))) return;
+
+  const eventId = typeof req.params?.eventId === 'string' ? req.params.eventId.trim() : '';
+  if (!/^\d{1,20}$/.test(eventId)) {
+    return res.status(400).json({ error: 'Quicket eventId must be a numeric identifier.' });
+  }
+
+  const cfg = getQuicketConfig();
+  if (!cfg?.apiKey || !cfg?.userToken) {
     return res.status(503).json({
       error: 'QUICKET_API_KEY and QUICKET_USER_TOKEN must be configured on the server for guest sync.',
     });
   }
 
+  const rawPage = Number(req.query?.page);
+  const page = Number.isFinite(rawPage) ? Math.min(Math.max(Math.trunc(rawPage), 1), 100) : 1;
+  const rawPageSize = Number(req.query?.pageSize);
+  const pageSize = Number.isFinite(rawPageSize) ? Math.min(Math.max(Math.trunc(rawPageSize), 1), 100) : 50;
+
   try {
     const target = new URL(`${cfg.baseUrl}/api/events/${eventId}/guests`);
     target.searchParams.set('api_key', cfg.apiKey);
+    target.searchParams.set('page', String(page));
+    target.searchParams.set('pageSize', String(pageSize));
 
-    const response = await fetch(target.toString(), {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        usertoken: cfg.userToken,
-      },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!response.ok) {
-      return res.status(502).json({ error: `Quicket guest API returned status ${response.status}.` });
+    const result = await executeQuicketRequest(target, cfg, { includeUserToken: true });
+    if (!result.ok) {
+      return res.status(result.status).json({ code: result.code, error: result.error });
     }
-    const payload = await response.json();
-    return res.json(payload);
+    return res.json(result.payload);
   } catch {
     console.error('Quicket guest list sync failed.');
     return res.status(502).json({ error: 'Failed to fetch Quicket event guests.' });
+  }
+});
+
+app.get('/api/quicket/events/:eventId/orders', paymentEftLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!(await authorizeAdminOrSupabaseUser(req, res))) return;
+
+  const eventId = typeof req.params?.eventId === 'string' ? req.params.eventId.trim() : '';
+  if (!/^\d{1,20}$/.test(eventId)) {
+    return res.status(400).json({ error: 'Quicket eventId must be a numeric identifier.' });
+  }
+
+  const cfg = getQuicketConfig();
+  if (!cfg?.apiKey || !cfg?.userToken) {
+    return res.status(503).json({
+      error: 'QUICKET_API_KEY and QUICKET_USER_TOKEN must be configured on the server for order sync.',
+    });
+  }
+
+  const rawPage = Number(req.query?.page);
+  const page = Number.isFinite(rawPage) ? Math.min(Math.max(Math.trunc(rawPage), 1), 100) : 1;
+  const rawPageSize = Number(req.query?.pageSize);
+  const pageSize = Number.isFinite(rawPageSize) ? Math.min(Math.max(Math.trunc(rawPageSize), 1), 100) : 50;
+
+  try {
+    const target = new URL(`${cfg.baseUrl}/api/events/${eventId}/orders`);
+    target.searchParams.set('api_key', cfg.apiKey);
+    target.searchParams.set('page', String(page));
+    target.searchParams.set('pageSize', String(pageSize));
+
+    const result = await executeQuicketRequest(target, cfg, { includeUserToken: true });
+    if (!result.ok) {
+      return res.status(result.status).json({ code: result.code, error: result.error });
+    }
+    return res.json(result.payload);
+  } catch {
+    console.error('Quicket order list sync failed.');
+    return res.status(502).json({ error: 'Failed to fetch Quicket event orders.' });
+  }
+});
+
+app.post('/api/quicket/events/:eventId/checkin', paymentEftLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!(await authorizeAdminOrSupabaseUser(req, res))) return;
+
+  const eventId = typeof req.params?.eventId === 'string' ? req.params.eventId.trim() : '';
+  if (!/^\d{1,20}$/.test(eventId)) {
+    return res.status(400).json({ error: 'Quicket eventId must be a numeric identifier.' });
+  }
+
+  const ticketId = sanitizeInputString(req.body?.ticketId || req.body?.barcode || req.body?.reference, 64);
+  if (!ticketId) {
+    return res.status(400).json({ error: 'ticketId or barcode is required to check in a Quicket guest.' });
+  }
+
+  const cfg = getQuicketConfig();
+  if (!cfg?.apiKey || !cfg?.userToken) {
+    return res.status(503).json({
+      error: 'QUICKET_API_KEY and QUICKET_USER_TOKEN must be configured on the server for check-in.',
+    });
+  }
+
+  try {
+    const target = new URL(`${cfg.baseUrl}/api/events/${eventId}/guests/${encodeURIComponent(ticketId)}/checkin`);
+    target.searchParams.set('api_key', cfg.apiKey);
+
+    let result = await executeQuicketRequest(target, cfg, {
+      method: 'POST',
+      body: { checkedIn: true, barcode: ticketId },
+      includeUserToken: true,
+    });
+
+    if (!result.ok && result.status === 404) {
+      const altUrl = new URL(`${cfg.baseUrl}/api/events/${eventId}/checkin`);
+      altUrl.searchParams.set('api_key', cfg.apiKey);
+      result = await executeQuicketRequest(altUrl, cfg, {
+        method: 'POST',
+        body: { ticketId, barcode: ticketId, checkedIn: true },
+        includeUserToken: true,
+      });
+    }
+
+    if (!result.ok) {
+      return res.status(result.status).json({ code: result.code, error: result.error });
+    }
+    return res.json(result.payload);
+  } catch {
+    console.error('Quicket guest check-in failed.');
+    return res.status(502).json({ error: 'Failed to complete Quicket guest check-in.' });
+  }
+});
+
+app.post('/api/quicket/events/:eventId/discountcodes', paymentEftLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!(await authorizeAdminOrSupabaseUser(req, res))) return;
+
+  const eventId = typeof req.params?.eventId === 'string' ? req.params.eventId.trim() : '';
+  if (!/^\d{1,20}$/.test(eventId)) {
+    return res.status(400).json({ error: 'Quicket eventId must be a numeric identifier.' });
+  }
+
+  const code = sanitizeInputString(req.body?.code, 32).toUpperCase();
+  if (!/^[A-Z0-9_-]{3,32}$/.test(code)) {
+    return res.status(400).json({ error: 'Discount code must be 3 to 32 alphanumeric characters (- or _ allowed).' });
+  }
+
+  const discountPercentage = req.body?.discountPercentage !== undefined ? Number(req.body.discountPercentage) : undefined;
+  const discountAmount = req.body?.discountAmount !== undefined ? Number(req.body.discountAmount) : undefined;
+  if (
+    (discountPercentage === undefined || !Number.isFinite(discountPercentage) || discountPercentage <= 0 || discountPercentage > 100) &&
+    (discountAmount === undefined || !Number.isFinite(discountAmount) || discountAmount <= 0)
+  ) {
+    return res.status(400).json({ error: 'Specify a valid discountPercentage (1-100) or positive discountAmount.' });
+  }
+
+  const cfg = getQuicketConfig();
+  if (!cfg?.apiKey || !cfg?.userToken) {
+    return res.status(503).json({
+      error: 'QUICKET_API_KEY and QUICKET_USER_TOKEN must be configured on the server to manage discount codes.',
+    });
+  }
+
+  try {
+    const target = new URL(`${cfg.baseUrl}/api/events/${eventId}/discountcodes`);
+    target.searchParams.set('api_key', cfg.apiKey);
+
+    const maxUses = req.body?.maxUses !== undefined && Number(req.body.maxUses) > 0 ? Math.trunc(Number(req.body.maxUses)) : undefined;
+    const payload: Record<string, unknown> = {
+      code,
+      ...(discountPercentage !== undefined ? { discountPercentage } : {}),
+      ...(discountAmount !== undefined ? { discountAmount } : {}),
+      ...(maxUses ? { numberOfUses: maxUses } : {}),
+    };
+
+    const result = await executeQuicketRequest(target, cfg, {
+      method: 'POST',
+      body: payload,
+      includeUserToken: true,
+    });
+    if (!result.ok) {
+      return res.status(result.status).json({ code: result.code, error: result.error });
+    }
+    return res.json(result.payload);
+  } catch {
+    console.error('Quicket discount code creation failed.');
+    return res.status(502).json({ error: 'Failed to create Quicket discount code.' });
+  }
+});
+
+// -------------------------------------------------------------
+// 10C. Live Payment Gateway Collection, Webhooks & Organizer Payouts (Stripe & M-Pesa)
+// -------------------------------------------------------------
+type GatewayProviderId = 'stripe_card' | 'mpesa';
+
+interface PaymentSessionRecord {
+  orderReference: string;
+  orderId?: string;
+  provider: GatewayProviderId;
+  amountMinor: number;
+  currency: string;
+  email: string;
+  externalRef: string;
+  checkoutRequestId?: string;
+  stripeSessionId?: string;
+  authorizationUrl?: string;
+  status: 'initialized' | 'verified' | 'failed';
+  gatewayReference?: string;
+  verifiedAt?: string;
+  createdAt: string;
+}
+
+const ZERO_DECIMAL_GATEWAY_CURRENCIES = new Set(['RWF', 'UGX', 'TZS', 'XOF', 'XAF', 'BIF', 'JPY', 'KRW']);
+const MAX_PAYMENT_SESSIONS = 2000;
+const MAX_PAYMENT_WEBHOOK_DELIVERIES = 5000;
+
+const paymentSessionRegistry = new Map<string, PaymentSessionRecord>();
+const paymentSessionByExternalId = new Map<string, string>();
+const seenPaymentWebhookDeliveries = new Map<string, string>();
+
+function recordPaymentSession(session: PaymentSessionRecord): void {
+  if (paymentSessionRegistry.size >= MAX_PAYMENT_SESSIONS && !paymentSessionRegistry.has(session.orderReference)) {
+    const oldestKey = paymentSessionRegistry.keys().next().value;
+    if (oldestKey) {
+      const oldest = paymentSessionRegistry.get(oldestKey);
+      paymentSessionRegistry.delete(oldestKey);
+      if (oldest?.externalRef) paymentSessionByExternalId.delete(oldest.externalRef);
+      if (oldest?.checkoutRequestId) paymentSessionByExternalId.delete(oldest.checkoutRequestId);
+      if (oldest?.stripeSessionId) paymentSessionByExternalId.delete(oldest.stripeSessionId);
+    }
+  }
+  paymentSessionRegistry.set(session.orderReference, session);
+  if (session.externalRef) paymentSessionByExternalId.set(session.externalRef, session.orderReference);
+  if (session.checkoutRequestId) paymentSessionByExternalId.set(session.checkoutRequestId, session.orderReference);
+  if (session.stripeSessionId) paymentSessionByExternalId.set(session.stripeSessionId, session.orderReference);
+}
+
+function recordPaymentWebhookDelivery(key: string): boolean {
+  if (seenPaymentWebhookDeliveries.has(key)) return false;
+  if (seenPaymentWebhookDeliveries.size >= MAX_PAYMENT_WEBHOOK_DELIVERIES) {
+    const oldest = seenPaymentWebhookDeliveries.keys().next().value;
+    if (oldest) seenPaymentWebhookDeliveries.delete(oldest);
+  }
+  seenPaymentWebhookDeliveries.set(key, new Date().toISOString());
+  return true;
+}
+
+function minorToMajorAmount(amountMinor: number, currency: string): number {
+  return ZERO_DECIMAL_GATEWAY_CURRENCIES.has(currency.toUpperCase())
+    ? Math.round(amountMinor)
+    : Number((amountMinor / 100).toFixed(2));
+}
+
+const EFT_SETTLEMENT_BUSINESS_DAYS = 4;
+
+interface EftBankDirectoryEntry {
+  code: string;
+  name: string;
+  country: string;
+  currency: string;
+  universalBranchCode: string;
+  swiftCode: string;
+  railLabel: string;
+  accountHint: string;
+}
+
+const EFT_BANK_DIRECTORY: EftBankDirectoryEntry[] = [
+  { code: 'ZA-FNB', name: 'First National Bank (FNB)', country: 'ZA', currency: 'ZAR', universalBranchCode: '250655', swiftCode: 'FIRNZAJJ', railLabel: 'South African EFT (BankservAfrica)', accountHint: '10–11 digit Cheque/Business account' },
+  { code: 'ZA-SBSA', name: 'Standard Bank South Africa', country: 'ZA', currency: 'ZAR', universalBranchCode: '051001', swiftCode: 'SBZAZAJJ', railLabel: 'South African EFT (BankservAfrica)', accountHint: '9–11 digit Business Current account' },
+  { code: 'ZA-ABSA', name: 'Absa Bank South Africa', country: 'ZA', currency: 'ZAR', universalBranchCode: '632005', swiftCode: 'ABSAZAJJ', railLabel: 'South African EFT (BankservAfrica)', accountHint: '10 digit Absa Cheque account' },
+  { code: 'ZA-NED', name: 'Nedbank', country: 'ZA', currency: 'ZAR', universalBranchCode: '198765', swiftCode: 'NEDSZAJJ', railLabel: 'South African EFT (BankservAfrica)', accountHint: '10 digit Nedbank Business account' },
+  { code: 'ZA-CAP', name: 'Capitec Bank', country: 'ZA', currency: 'ZAR', universalBranchCode: '470010', swiftCode: 'CABLZAJJ', railLabel: 'South African EFT (BankservAfrica)', accountHint: '10 digit Capitec Business/GlobalOne' },
+  { code: 'ZA-INV', name: 'Investec Bank', country: 'ZA', currency: 'ZAR', universalBranchCode: '580105', swiftCode: 'IVESZAJJ', railLabel: 'South African EFT (BankservAfrica)', accountHint: '11 digit Investec Corporate account' },
+  { code: 'ZA-DISC', name: 'Discovery Bank', country: 'ZA', currency: 'ZAR', universalBranchCode: '679000', swiftCode: 'DISCZAJJ', railLabel: 'South African EFT (BankservAfrica)', accountHint: '10–11 digit Discovery account' },
+  { code: 'ZA-TYME', name: 'TymeBank', country: 'ZA', currency: 'ZAR', universalBranchCode: '678910', swiftCode: 'TYMEZAJJ', railLabel: 'South African EFT (BankservAfrica)', accountHint: '10–11 digit TymeBank account' },
+  { code: 'KE-KCB', name: 'KCB Bank Kenya', country: 'KE', currency: 'KES', universalBranchCode: '01', swiftCode: 'KCBLKENX', railLabel: 'Kenya PesaLink / EFT Clearing', accountHint: '10–13 digit KCB account' },
+  { code: 'KE-EQ', name: 'Equity Bank Kenya', country: 'KE', currency: 'KES', universalBranchCode: '68', swiftCode: 'EQBLKENA', railLabel: 'Kenya PesaLink / EFT Clearing', accountHint: '13 digit Equity Bank account' },
+  { code: 'KE-COOP', name: 'Co-operative Bank of Kenya', country: 'KE', currency: 'KES', universalBranchCode: '11', swiftCode: 'KCOOKENA', railLabel: 'Kenya PesaLink / EFT Clearing', accountHint: '14 digit Co-op account' },
+  { code: 'KE-NCBA', name: 'NCBA Bank Kenya', country: 'KE', currency: 'KES', universalBranchCode: '07', swiftCode: 'CBAFKENX', railLabel: 'Kenya PesaLink / EFT Clearing', accountHint: '10 digit NCBA account' },
+  { code: 'KE-MPESA', name: 'Safaricom M-Pesa Business Till / MSISDN', country: 'KE', currency: 'KES', universalBranchCode: 'MPESA', swiftCode: 'MPESKENX', railLabel: 'M-Pesa Daraja B2C Settlement', accountHint: '2547XXXXXXXX or Paybill' },
+  { code: 'NG-GTB', name: 'Guaranty Trust Bank (GTBank)', country: 'NG', currency: 'NGN', universalBranchCode: '058', swiftCode: 'GTBINGLA', railLabel: 'Nigeria NIBSS Instant Payment / EFT', accountHint: '10 digit NUBAN account' },
+  { code: 'NG-ACC', name: 'Access Bank Nigeria', country: 'NG', currency: 'NGN', universalBranchCode: '044', swiftCode: 'ABNGNGLA', railLabel: 'Nigeria NIBSS Instant Payment / EFT', accountHint: '10 digit NUBAN account' },
+  { code: 'NG-ZEN', name: 'Zenith Bank', country: 'NG', currency: 'NGN', universalBranchCode: '057', swiftCode: 'ZEIBNGLA', railLabel: 'Nigeria NIBSS Instant Payment / EFT', accountHint: '10 digit NUBAN account' },
+  { code: 'NG-UBA', name: 'United Bank for Africa (UBA)', country: 'NG', currency: 'NGN', universalBranchCode: '033', swiftCode: 'UNAFNGLA', railLabel: 'Nigeria NIBSS Instant Payment / EFT', accountHint: '10 digit NUBAN account' },
+  { code: 'GH-GCB', name: 'GCB Bank Ghana', country: 'GH', currency: 'GHS', universalBranchCode: '040100', swiftCode: 'GHCBGHAC', railLabel: 'Ghana GhIPSS EFT Clearing', accountHint: '13 digit GCB account' },
+  { code: 'GH-ECO', name: 'Ecobank Ghana', country: 'GH', currency: 'GHS', universalBranchCode: '130100', swiftCode: 'ECOCGHAC', railLabel: 'Ghana GhIPSS EFT Clearing', accountHint: '13–14 digit Ecobank account' },
+  { code: 'RW-BK', name: 'Bank of Kigali', country: 'RW', currency: 'RWF', universalBranchCode: '040', swiftCode: 'BKIGRWRW', railLabel: 'Rwanda RIPPS EFT Clearing', accountHint: '12–16 digit BK account' },
+  { code: 'GB-BAR', name: 'Barclays UK', country: 'GB', currency: 'GBP', universalBranchCode: '200000', swiftCode: 'BUKBGB22', railLabel: 'UK Faster Payments / BACS EFT', accountHint: '8 digit UK account + 6 digit Sort Code' },
+  { code: 'GB-HSBC', name: 'HSBC UK', country: 'GB', currency: 'GBP', universalBranchCode: '400000', swiftCode: 'HBUKGB4B', railLabel: 'UK Faster Payments / BACS EFT', accountHint: '8 digit UK account + 6 digit Sort Code' },
+  { code: 'EU-SEPA', name: 'SEPA / Eurozone IBAN Bank', country: 'EU', currency: 'EUR', universalBranchCode: 'SEPA', swiftCode: 'DEUTDEFF', railLabel: 'SEPA Instant / SCT Euro EFT', accountHint: 'Valid ISO 13616 IBAN + BIC' },
+  { code: 'US-ACH', name: 'US Commercial Bank (ACH / Fedwire)', country: 'US', currency: 'USD', universalBranchCode: '021000021', swiftCode: 'CHASUS33', railLabel: 'US ACH / Fedwire EFT', accountHint: 'Account + 9 digit ABA Routing Number' },
+];
+
+function addBusinessDaysUtc(startInput: string | Date, businessDays = EFT_SETTLEMENT_BUSINESS_DAYS): Date | null {
+  const start = startInput instanceof Date ? new Date(startInput.getTime()) : new Date(startInput);
+  if (Number.isNaN(start.getTime())) return null;
+  const targetDays = Math.max(0, Math.floor(businessDays));
+  if (targetDays === 0) return start;
+  const cursor = new Date(start.getTime());
+  let counted = 0;
+  let guard = 0;
+  while (counted < targetDays && guard < 365) {
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+    const utcDay = cursor.getUTCDay();
+    if (utcDay >= 1 && utcDay <= 5) {
+      counted += 1;
+    }
+    guard += 1;
+  }
+  return cursor;
+}
+
+function isValidIbanChecksum(raw: string): boolean {
+  const cleaned = raw.replace(/\s+/g, '').toUpperCase();
+  if (!/^[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}$/.test(cleaned)) return false;
+  const rearranged = cleaned.slice(4) + cleaned.slice(0, 4);
+  let remainder = 0;
+  for (const ch of rearranged) {
+    const code = ch.charCodeAt(0);
+    const expanded = code >= 65 && code <= 90 ? String(code - 55) : ch;
+    for (const digitChar of expanded) {
+      remainder = (remainder * 10 + Number(digitChar)) % 97;
+    }
+  }
+  return remainder === 1;
+}
+
+function isValidAbaRouting(raw: string): boolean {
+  const digits = raw.replace(/\D/g, '');
+  if (!/^\d{9}$/.test(digits)) return false;
+  const d = digits.split('').map(Number);
+  const checksum =
+    3 * (d[0] + d[3] + d[6]) +
+    7 * (d[1] + d[4] + d[7]) +
+    1 * (d[2] + d[5] + d[8]);
+  return checksum % 10 === 0;
+}
+
+function getWiseApiBaseUrl(): string {
+  return process.env.WISE_ENV?.trim().toLowerCase() === 'production'
+    ? 'https://api.transferwise.com'
+    : 'https://api.sandbox.transferwise.tech';
+}
+
+function getPaymentGatewayCapabilities() {
+  const stripe_card = Boolean(process.env.STRIPE_SECRET_KEY?.trim());
+  const mpesa = Boolean(
+    process.env.MPESA_CONSUMER_KEY?.trim() &&
+      process.env.MPESA_CONSUMER_SECRET?.trim() &&
+      process.env.MPESA_SHORTCODE?.trim() &&
+      process.env.MPESA_PASSKEY?.trim()
+  );
+  const mpesaB2c = Boolean(
+    mpesa &&
+      process.env.MPESA_B2C_INITIATOR_NAME?.trim() &&
+      process.env.MPESA_B2C_SECURITY_CREDENTIAL?.trim()
+  );
+  const wiseConfigured = Boolean(process.env.WISE_API_TOKEN?.trim() && process.env.WISE_PROFILE_ID?.trim());
+  const webhookConfigured = Boolean(process.env.EFT_WEBHOOK_SECRET?.trim());
+  const eftEnabled = wiseConfigured || stripe_card || mpesaB2c;
+
+  return {
+    providers: { stripe_card, mpesa },
+    webhooks: {
+      stripe_card: Boolean(process.env.STRIPE_WEBHOOK_SECRET?.trim()),
+      mpesa,
+    },
+    payouts: {
+      stripe: stripe_card,
+      mpesa: mpesaB2c,
+      wise: wiseConfigured,
+      eftEnabled,
+      enabled: eftEnabled,
+    },
+    eft: {
+      wiseConfigured,
+      stripeConfigured: stripe_card,
+      mpesaB2cConfigured: mpesaB2c,
+      webhookConfigured,
+      settlementBusinessDays: EFT_SETTLEMENT_BUSINESS_DAYS,
+      autoSweepActive: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() && eftEnabled),
+    },
+    hasLiveProvider: stripe_card || mpesa,
+  };
+}
+
+function getRequiredEnvVarsForProvider(provider: GatewayProviderId): string[] {
+  switch (provider) {
+    case 'stripe_card':
+      return ['STRIPE_SECRET_KEY'];
+    case 'mpesa':
+      return ['MPESA_CONSUMER_KEY', 'MPESA_CONSUMER_SECRET', 'MPESA_SHORTCODE', 'MPESA_PASSKEY'];
+  }
+}
+
+function normalizeCallbackUrl(rawUrl: unknown, fallbackOrigin: string): string | null {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return `${fallbackOrigin}/checkout`;
+  }
+  const trimmed = rawUrl.trim();
+  if (isSafeHttpsUrl(trimmed)) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (!isProd && parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+      return trimmed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function formatMpesaTimestamp(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return [
+    date.getUTCFullYear(),
+    pad(date.getUTCMonth() + 1),
+    pad(date.getUTCDate()),
+    pad(date.getUTCHours()),
+    pad(date.getUTCMinutes()),
+    pad(date.getUTCSeconds()),
+  ].join('');
+}
+
+function normalizeMpesaPhone(rawPhone: string): string | null {
+  const digits = rawPhone.replace(/\D/g, '');
+  if (digits.length < 9 || digits.length > 15) return null;
+  if (digits.startsWith('0') && digits.length === 10) {
+    return `254${digits.slice(1)}`;
+  }
+  return digits;
+}
+
+async function getMpesaAccessToken(): Promise<string> {
+  const consumerKey = process.env.MPESA_CONSUMER_KEY?.trim() || '';
+  const consumerSecret = process.env.MPESA_CONSUMER_SECRET?.trim() || '';
+  const baseUrl =
+    process.env.MPESA_ENV?.trim().toLowerCase() === 'production'
+      ? 'https://api.safaricom.co.ke'
+      : 'https://sandbox.safaricom.co.ke';
+
+  const creds = Buffer.from(`${consumerKey}:${consumerSecret}`).toString('base64');
+  const tokenRes = await fetch(`${baseUrl}/oauth/v1/generate?grant_type=client_credentials`, {
+    method: 'GET',
+    headers: { Authorization: `Basic ${creds}`, Accept: 'application/json' },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!tokenRes.ok) {
+    throw new Error(`M-Pesa OAuth failed (${tokenRes.status}).`);
+  }
+  const tokenJson = (await tokenRes.json().catch(() => ({}))) as { access_token?: string };
+  if (!tokenJson.access_token) {
+    throw new Error('M-Pesa OAuth response did not include an access token.');
+  }
+  return tokenJson.access_token;
+}
+
+async function syncOrderPaymentToSupabaseServiceRole(params: {
+  orderId?: string;
+  orderReference: string;
+  provider: string;
+  gatewayReference: string;
+}): Promise<void> {
+  const { url } = getActiveSupabaseEnv();
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!serviceRoleKey || !isSafeHttpsUrl(url)) return;
+
+  try {
+    const filter = params.orderId && /^[0-9a-f-]{36}$/i.test(params.orderId)
+      ? `id=eq.${encodeURIComponent(params.orderId)}`
+      : `order_reference=eq.${encodeURIComponent(params.orderReference)}`;
+
+    await fetch(`${url}/rest/v1/orders?${filter}`, {
+      method: 'PATCH',
+      headers: {
+        apikey: serviceRoleKey,
+        Authorization: `Bearer ${serviceRoleKey}`,
+        'Content-Type': 'application/json',
+        Prefer: 'return=minimal',
+      },
+      body: JSON.stringify({
+        payment_status: 'succeeded',
+        payment_provider: params.provider,
+        transaction_reference: params.gatewayReference,
+      }),
+      signal: AbortSignal.timeout(6_000),
+    });
+  } catch {
+    // Non-fatal background sync
+  }
+}
+
+async function verifySupabaseOrganizerJwt(
+  jwt: string,
+  organizerId: string
+): Promise<{
+  userId: string;
+  email: string;
+  organizer: {
+    id: string;
+    bankName?: string;
+    accountNumber?: string;
+    accountHolder?: string;
+    branchCode?: string;
+    swiftCode?: string;
+    country?: string;
+    currency?: string;
+    accountType?: string;
+    bankConfirmed?: boolean;
+  };
+} | null> {
+  const { url, anonKey } = getActiveSupabaseEnv();
+  if (!anonKey || !isSafeHttpsUrl(url)) return null;
+
+  try {
+    const userRes = await fetch(`${url}/auth/v1/user`, {
+      headers: {
+        apikey: anonKey,
+        Authorization: `Bearer ${jwt}`,
+      },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!userRes.ok) return null;
+    const userData = (await userRes.json().catch(() => null)) as { id?: string; email?: string } | null;
+    if (!userData?.id) return null;
+
+    const orgRes = await fetch(
+      `${url}/rest/v1/organizer_profiles?id=eq.${encodeURIComponent(organizerId)}&select=*`,
+      {
+        headers: {
+          apikey: anonKey,
+          Authorization: `Bearer ${jwt}`,
+        },
+        signal: AbortSignal.timeout(5_000),
+      }
+    );
+    if (!orgRes.ok) return null;
+    const rows = (await orgRes.json().catch(() => [])) as Array<Record<string, any>>;
+
+    const row = Array.isArray(rows) ? rows[0] : undefined;
+    if (!row?.id) return null;
+
+    const ownsByUid = Boolean(
+      (row.owner_id && row.owner_id === userData.id) ||
+        (row.owner_user_id && row.owner_user_id === userData.id)
+    );
+    const ownsByEmail = Boolean(
+      row.email && userData.email && String(row.email).trim().toLowerCase() === userData.email.trim().toLowerCase()
+    );
+    if (!ownsByUid && !ownsByEmail) return null;
+
+    return {
+      userId: userData.id,
+      email: userData.email || '',
+      organizer: {
+        id: String(row.id),
+        bankName: row.bank_name ? String(row.bank_name) : undefined,
+        accountNumber: row.bank_account_number
+          ? String(row.bank_account_number)
+          : row.account_number
+            ? String(row.account_number)
+            : undefined,
+        accountHolder: row.bank_account_holder
+          ? String(row.bank_account_holder)
+          : row.account_holder
+            ? String(row.account_holder)
+            : undefined,
+        branchCode: row.bank_branch_code
+          ? String(row.bank_branch_code)
+          : row.branch_code
+            ? String(row.branch_code)
+            : undefined,
+        swiftCode: row.bank_swift_code ? String(row.bank_swift_code) : undefined,
+        country: row.bank_country ? String(row.bank_country) : row.country ? String(row.country) : undefined,
+        currency: row.bank_currency ? String(row.bank_currency) : undefined,
+        accountType: row.bank_account_type ? String(row.bank_account_type) : undefined,
+        bankConfirmed: Boolean(row.bank_details_confirmed ?? row.bank_confirmed),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+app.get('/api/payments/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  return res.json(getPaymentGatewayCapabilities());
+});
+
+app.post('/api/payments/initialize', paymentEftLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+
+  const rawProvider = typeof req.body?.provider === 'string' ? req.body.provider.trim().toLowerCase() : '';
+  const validProviders: GatewayProviderId[] = ['stripe_card', 'mpesa'];
+  if (!validProviders.includes(rawProvider as GatewayProviderId)) {
+    return res.status(400).json({
+      error: 'Payment provider must be stripe_card or mpesa.',
+    });
+  }
+  const provider = rawProvider as GatewayProviderId;
+
+  const orderReference = sanitizeInputString(req.body?.orderReference, 64);
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(orderReference)) {
+    return res.status(400).json({ error: 'Valid orderReference is required.' });
+  }
+
+  const orderId = sanitizeInputString(req.body?.orderId, 64) || undefined;
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!isValidEmailAddress(email)) {
+    return res.status(400).json({ error: 'Valid customer email is required.' });
+  }
+
+  const amountMinor = Number(req.body?.amountMinor);
+  if (!Number.isInteger(amountMinor) || amountMinor <= 0 || amountMinor > 500_000_000) {
+    return res.status(400).json({ error: 'amountMinor must be a positive integer.' });
+  }
+
+  const currency = sanitizeInputString(req.body?.currency, 8).toUpperCase();
+  if (!/^[A-Z]{3}$/.test(currency)) {
+    return res.status(400).json({ error: 'currency must be a 3-letter ISO currency code.' });
+  }
+
+  const customerName = sanitizeInputString(req.body?.customerName, 120) || 'Attendee';
+  const eventTitle = sanitizeInputString(req.body?.eventTitle, 140) || 'NEXORA Event Pass';
+  const publicBase = resolvePublicBaseUrl(req) || 'https://nexora.events';
+  const callbackUrl = normalizeCallbackUrl(req.body?.callbackUrl, publicBase);
+  if (!callbackUrl) {
+    return res.status(400).json({ error: 'Invalid or unsafe callbackUrl.' });
+  }
+
+  const caps = getPaymentGatewayCapabilities();
+  if (!caps.providers[provider]) {
+    const requiredEnvVars = getRequiredEnvVarsForProvider(provider);
+    return res.status(503).json({
+      code: 'PSP_NOT_CONFIGURED',
+      provider,
+      requiredEnvVars,
+      error: `${provider === 'stripe_card' ? 'Stripe' : 'M-Pesa'} live payments require ${requiredEnvVars.join(' & ')} in Settings > Secrets.`,
+    });
+  }
+
+  try {
+    if (provider === 'stripe_card') {
+      const secretKey = process.env.STRIPE_SECRET_KEY!.trim();
+      const form = new URLSearchParams();
+      form.set('mode', 'payment');
+      form.set('payment_method_types[0]', 'card');
+      form.set('customer_email', email);
+      form.set('client_reference_id', orderReference);
+      form.set('line_items[0][price_data][currency]', currency.toLowerCase());
+      form.set('line_items[0][price_data][unit_amount]', String(amountMinor));
+      form.set('line_items[0][price_data][product_data][name]', eventTitle);
+      form.set('line_items[0][quantity]', '1');
+      form.set('success_url', `${callbackUrl}?session_id={CHECKOUT_SESSION_ID}&ref=${encodeURIComponent(orderReference)}`);
+      form.set('cancel_url', callbackUrl);
+      form.set('metadata[orderReference]', orderReference);
+      if (orderId) form.set('metadata[orderId]', orderId);
+
+      const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${secretKey}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: form.toString(),
+        signal: AbortSignal.timeout(12_000),
+      });
+
+      const stripeJson = (await stripeRes.json().catch(() => ({}))) as {
+        id?: string;
+        url?: string;
+        error?: { message?: string };
+      };
+      if (!stripeRes.ok || !stripeJson.id || !stripeJson.url || !isSafeHttpsUrl(stripeJson.url)) {
+        return res.status(502).json({
+          error: sanitizeInputString(stripeJson.error?.message || 'Stripe Checkout initialization failed.', 180),
+        });
+      }
+
+      const session: PaymentSessionRecord = {
+        orderReference,
+        orderId,
+        provider,
+        amountMinor,
+        currency,
+        email,
+        externalRef: stripeJson.id,
+        stripeSessionId: stripeJson.id,
+        authorizationUrl: stripeJson.url,
+        status: 'initialized',
+        createdAt: new Date().toISOString(),
+      };
+      recordPaymentSession(session);
+
+      return res.json({
+        initialized: true,
+        provider,
+        mode: 'redirect',
+        orderReference,
+        gatewayReference: stripeJson.id,
+        authorizationUrl: stripeJson.url,
+      });
+    }
+
+    // M-Pesa Daraja STK Push
+    const normalizedPhone = normalizeMpesaPhone(typeof req.body?.phone === 'string' ? req.body.phone : '');
+    if (!normalizedPhone) {
+      return res.status(400).json({ error: 'A valid M-Pesa phone number (e.g. +254712345678) is required.' });
+    }
+
+    const accessToken = await getMpesaAccessToken();
+    const shortcode = process.env.MPESA_SHORTCODE!.trim();
+    const passkey = process.env.MPESA_PASSKEY!.trim();
+    const timestamp = formatMpesaTimestamp();
+    const password = Buffer.from(`${shortcode}${passkey}${timestamp}`).toString('base64');
+    const stkBaseUrl =
+      process.env.MPESA_ENV?.trim().toLowerCase() === 'production'
+        ? 'https://api.safaricom.co.ke'
+        : 'https://sandbox.safaricom.co.ke';
+    const stkMajorAmount = Math.max(1, Math.round(minorToMajorAmount(amountMinor, currency)));
+
+    const stkRes = await fetch(`${stkBaseUrl}/mpesa/stkpush/v1/processrequest`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        BusinessShortCode: shortcode,
+        Password: password,
+        Timestamp: timestamp,
+        TransactionType: 'CustomerPayBillOnline',
+        Amount: stkMajorAmount,
+        PartyA: normalizedPhone,
+        PartyB: shortcode,
+        PhoneNumber: normalizedPhone,
+        CallBackURL: `${publicBase}/api/webhooks/mpesa`,
+        AccountReference: orderReference.slice(0, 12),
+        TransactionDesc: eventTitle.slice(0, 20),
+      }),
+      signal: AbortSignal.timeout(12_000),
+    });
+
+    const stkJson = (await stkRes.json().catch(() => ({}))) as {
+      CheckoutRequestID?: string;
+      MerchantRequestID?: string;
+      ResponseCode?: string;
+      CustomerMessage?: string;
+      errorMessage?: string;
+    };
+    if (!stkRes.ok || stkJson.ResponseCode !== '0' || !stkJson.CheckoutRequestID) {
+      return res.status(502).json({
+        error: sanitizeInputString(stkJson.errorMessage || stkJson.CustomerMessage || 'M-Pesa STK Push failed.', 180),
+      });
+    }
+
+    const session: PaymentSessionRecord = {
+      orderReference,
+      orderId,
+      provider,
+      amountMinor,
+      currency,
+      email,
+      externalRef: stkJson.CheckoutRequestID,
+      checkoutRequestId: stkJson.CheckoutRequestID,
+      status: 'initialized',
+      createdAt: new Date().toISOString(),
+    };
+    recordPaymentSession(session);
+
+    return res.json({
+      initialized: true,
+      provider,
+      mode: 'stk_push',
+      orderReference,
+      gatewayReference: stkJson.CheckoutRequestID,
+      customerMessage: stkJson.CustomerMessage || 'Approve the M-Pesa PIN prompt sent to your handset.',
+    });
+  } catch (err: any) {
+    console.error('Payment initialization error:', err?.message || err);
+    return res.status(502).json({ error: 'Unable to communicate with payment gateway.' });
+  }
+});
+
+app.post('/api/payments/verify', paymentEftLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+
+  const orderReference = sanitizeInputString(req.body?.orderReference, 64);
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(orderReference)) {
+    return res.status(400).json({ error: 'Valid orderReference is required.' });
+  }
+
+  const session = paymentSessionRegistry.get(orderReference);
+  const rawProvider = typeof req.body?.provider === 'string'
+    ? req.body.provider.trim().toLowerCase()
+    : session?.provider || '';
+  const validProviders: GatewayProviderId[] = ['stripe_card', 'mpesa'];
+  if (!validProviders.includes(rawProvider as GatewayProviderId)) {
+    return res.status(400).json({ error: 'Valid payment provider (stripe_card or mpesa) is required.' });
+  }
+  const provider = rawProvider as GatewayProviderId;
+
+  const expectedAmountMinor = session?.amountMinor ?? Number(req.body?.amountMinor || 0);
+  const expectedCurrency = (session?.currency || sanitizeInputString(req.body?.currency, 8) || 'ZAR').toUpperCase();
+
+  if (session?.status === 'verified') {
+    return res.json({
+      verified: true,
+      status: 'succeeded',
+      provider: session.provider,
+      orderReference,
+      gatewayReference: session.gatewayReference || session.externalRef,
+      amountMinor: session.amountMinor,
+      currency: session.currency,
+    });
+  }
+
+  const caps = getPaymentGatewayCapabilities();
+  if (!caps.providers[provider]) {
+    const requiredEnvVars = getRequiredEnvVarsForProvider(provider);
+    return res.status(503).json({
+      code: 'PSP_NOT_CONFIGURED',
+      provider,
+      requiredEnvVars,
+      error: `${provider === 'stripe_card' ? 'Stripe' : 'M-Pesa'} verification requires ${requiredEnvVars.join(' & ')} in Settings > Secrets.`,
+    });
+  }
+
+  try {
+    if (provider === 'stripe_card') {
+      const secretKey = process.env.STRIPE_SECRET_KEY!.trim();
+      const sessionId = sanitizeInputString(req.body?.gatewayReference, 120) || session?.stripeSessionId || '';
+      if (!sessionId.startsWith('cs_')) {
+        return res.json({ verified: false, status: 'pending', provider, orderReference });
+      }
+      const stripeRes = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${secretKey}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(10_000),
+      });
+      const stripeJson = (await stripeRes.json().catch(() => ({}))) as {
+        payment_status?: string;
+        amount_total?: number;
+        currency?: string;
+        payment_intent?: string;
+      };
+      if (!stripeRes.ok) {
+        return res.json({ verified: false, status: 'pending', provider, orderReference });
+      }
+      const paidOk =
+        stripeJson.payment_status === 'paid' &&
+        Number(stripeJson.amount_total || 0) >= expectedAmountMinor &&
+        (stripeJson.currency || '').toUpperCase() === expectedCurrency;
+
+      if (paidOk) {
+        const ref = String(stripeJson.payment_intent || sessionId);
+        if (session) {
+          session.status = 'verified';
+          session.gatewayReference = ref;
+          session.verifiedAt = new Date().toISOString();
+          recordPaymentSession(session);
+        }
+        return res.json({
+          verified: true,
+          status: 'succeeded',
+          provider,
+          orderReference,
+          gatewayReference: ref,
+          amountMinor: Number(stripeJson.amount_total),
+          currency: expectedCurrency,
+        });
+      }
+      return res.json({ verified: false, status: 'pending', provider, orderReference });
+    }
+
+    if (provider === 'mpesa') {
+      const checkoutRequestId =
+        sanitizeInputString(req.body?.gatewayReference, 120) || session?.checkoutRequestId || '';
+      if (!checkoutRequestId) {
+        return res.json({ verified: false, status: 'pending', provider, orderReference });
+      }
+      const accessToken = await getMpesaAccessToken();
+      const shortcode = process.env.MPESA_SHORTCODE!.trim();
+      const passkey = process.env.MPESA_PASSKEY!.trim();
+      const timestamp = formatMpesaTimestamp();
+      const password = Buffer.from(`${shortcode}${passkey}${timestamp}`).toString('base64');
+      const stkBaseUrl =
+        process.env.MPESA_ENV?.trim().toLowerCase() === 'production'
+          ? 'https://api.safaricom.co.ke'
+          : 'https://sandbox.safaricom.co.ke';
+
+      const queryRes = await fetch(`${stkBaseUrl}/mpesa/stkpushquery/v1/query`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          BusinessShortCode: shortcode,
+          Password: password,
+          Timestamp: timestamp,
+          CheckoutRequestID: checkoutRequestId,
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const queryJson = (await queryRes.json().catch(() => ({}))) as { ResultCode?: string; ResultDesc?: string };
+      if (queryRes.ok && String(queryJson.ResultCode) === '0') {
+        if (session) {
+          session.status = 'verified';
+          session.gatewayReference = checkoutRequestId;
+          session.verifiedAt = new Date().toISOString();
+          recordPaymentSession(session);
+        }
+        return res.json({
+          verified: true,
+          status: 'succeeded',
+          provider,
+          orderReference,
+          gatewayReference: checkoutRequestId,
+        });
+      }
+      return res.json({
+        verified: false,
+        status: 'pending',
+        provider,
+        orderReference,
+        message: sanitizeInputString(queryJson.ResultDesc || 'Awaiting M-Pesa PIN confirmation on handset.', 160),
+      });
+    }
+
+    return res.json({
+      verified: false,
+      status: 'pending',
+      provider,
+      orderReference,
+    });
+  } catch (err: any) {
+    console.error('Payment verification error:', err?.message || err);
+    return res.status(502).json({ error: 'Unable to verify payment status with gateway.' });
+  }
+});
+
+// Cryptographic Payment Webhooks (Stripe & M-Pesa)
+app.post('/api/webhooks/stripe', async (req: Request & { rawBody?: Buffer }, res) => {
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim();
+  if (!webhookSecret) {
+    return res.status(503).json({ error: 'STRIPE_WEBHOOK_SECRET is not configured on the server.' });
+  }
+
+  const sigHeader = typeof req.headers['stripe-signature'] === 'string' ? req.headers['stripe-signature'].trim() : '';
+  if (!sigHeader) {
+    return res.status(401).json({ error: 'Missing stripe-signature header.' });
+  }
+
+  let timestamp = '';
+  const signatures: string[] = [];
+  for (const part of sigHeader.split(',')) {
+    const [k, v] = part.split('=');
+    if (k?.trim() === 't' && v) timestamp = v.trim();
+    if (k?.trim() === 'v1' && v) signatures.push(v.trim().toLowerCase());
+  }
+
+  const tsNum = Number(timestamp);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!timestamp || !Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > 300 || signatures.length === 0) {
+    return res.status(403).json({ error: 'Stripe webhook timestamp expired or signature malformed.' });
+  }
+
+  const rawPayload = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(req.body ?? {});
+  const expectedSig = crypto
+    .createHmac('sha256', webhookSecret)
+    .update(`${timestamp}.${rawPayload}`)
+    .digest('hex')
+    .toLowerCase();
+
+  if (!signatures.some((candidate) => timingSafeEqualNormalized(candidate, expectedSig))) {
+    return res.status(403).json({ error: 'Invalid Stripe webhook signature.' });
+  }
+
+  const eventId = sanitizeInputString(req.body?.id, 80) || 'stripe_evt';
+  const eventType = sanitizeInputString(req.body?.type, 64) || 'unknown';
+  const isFirst = recordPaymentWebhookDelivery(`stripe:${eventId}`);
+
+  if (isFirst && (eventType === 'checkout.session.completed' || eventType === 'payment_intent.succeeded')) {
+    const obj = req.body?.data?.object || {};
+    const orderRef = sanitizeInputString(obj?.client_reference_id || obj?.metadata?.orderReference, 64);
+    const sessionKey = paymentSessionByExternalId.get(String(obj?.id || '')) || orderRef;
+    const existing = sessionKey ? paymentSessionRegistry.get(sessionKey) : undefined;
+    if (existing) {
+      existing.status = 'verified';
+      existing.gatewayReference = sanitizeInputString(String(obj?.payment_intent || obj?.id || orderRef), 80);
+      existing.verifiedAt = new Date().toISOString();
+      recordPaymentSession(existing);
+    }
+    if (orderRef) {
+      await syncOrderPaymentToSupabaseServiceRole({
+        orderId: existing?.orderId,
+        orderReference: orderRef,
+        provider: 'stripe_card',
+        gatewayReference: String(obj?.payment_intent || obj?.id || orderRef),
+      });
+    }
+  }
+
+  return res.status(200).json({ received: true, duplicate: !isFirst, event: eventType });
+});
+
+app.post('/api/webhooks/mpesa', async (req, res) => {
+  const stkCallback = req.body?.Body?.stkCallback;
+  const checkoutRequestId = sanitizeInputString(stkCallback?.CheckoutRequestID, 120);
+  if (!checkoutRequestId) {
+    return res.status(400).json({ error: 'Invalid M-Pesa STK callback payload.' });
+  }
+
+  const mappedOrderRef = paymentSessionByExternalId.get(checkoutRequestId);
+  if (!mappedOrderRef) {
+    return res.status(403).json({ error: 'Unrecognized M-Pesa CheckoutRequestID.' });
+  }
+
+  const existing = paymentSessionRegistry.get(mappedOrderRef);
+  const isFirst = recordPaymentWebhookDelivery(`mpesa:${checkoutRequestId}`);
+  const resultCode = Number(stkCallback?.ResultCode);
+
+  if (isFirst && resultCode === 0 && existing) {
+    const items = Array.isArray(stkCallback?.CallbackMetadata?.Item) ? stkCallback.CallbackMetadata.Item : [];
+    const receiptItem = items.find((i: any) => i?.Name === 'MpesaReceiptNumber');
+    const gatewayRef = sanitizeInputString(String(receiptItem?.Value || checkoutRequestId), 80);
+    existing.status = 'verified';
+    existing.gatewayReference = gatewayRef;
+    existing.verifiedAt = new Date().toISOString();
+    recordPaymentSession(existing);
+
+    await syncOrderPaymentToSupabaseServiceRole({
+      orderId: existing.orderId,
+      orderReference: existing.orderReference,
+      provider: 'mpesa',
+      gatewayReference: gatewayRef,
+    });
+  }
+
+  return res.status(200).json({ ResultCode: 0, ResultDesc: 'Accepted' });
+});
+
+// Real-Time EFT Clearing Directory, Live Bank Verification & T+4 Settlement Engine
+app.get('/api/eft/banks', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const countryFilter = sanitizeInputString(req.query?.country, 4).toUpperCase();
+  const currencyFilter = sanitizeInputString(req.query?.currency, 4).toUpperCase();
+  const filtered = EFT_BANK_DIRECTORY.filter((entry) => {
+    if (countryFilter && entry.country !== countryFilter) return false;
+    if (currencyFilter && entry.currency !== currencyFilter) return false;
+    return true;
+  });
+  const caps = getPaymentGatewayCapabilities();
+  return res.json({
+    banks: filtered.length > 0 ? filtered : EFT_BANK_DIRECTORY,
+    eft: caps.eft,
+  });
+});
+
+app.post('/api/eft/verify-account', paymentEftLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+
+  const bankName = sanitizeInputString(req.body?.bankName, 120);
+  const accountHolder = sanitizeInputString(req.body?.accountHolder, 120);
+  const rawAccountNumber = sanitizeInputString(req.body?.accountNumber, 48).replace(/\s+/g, '');
+  const rawConfirmAccount = sanitizeInputString(req.body?.confirmAccountNumber, 48).replace(/\s+/g, '');
+  const branchCode = sanitizeInputString(req.body?.branchCode, 24).replace(/\s+/g, '');
+  const swiftCode = sanitizeInputString(req.body?.swiftCode, 16).replace(/\s+/g, '').toUpperCase();
+  const country = sanitizeInputString(req.body?.country, 4).toUpperCase() || 'ZA';
+  const currency = sanitizeInputString(req.body?.currency, 4).toUpperCase() || 'ZAR';
+  const organizerId = sanitizeInputString(req.body?.organizerId, 64);
+  const persistRequested = Boolean(req.body?.persist);
+
+  const checks: string[] = [];
+
+  if (bankName.length < 2) {
+    return res.status(400).json({ verified: false, error: 'Select or enter a valid bank institution name.' });
+  }
+  if (accountHolder.length < 2) {
+    return res.status(400).json({ verified: false, error: 'Enter the legal bank account holder name.' });
+  }
+  if (!/^[A-Za-z0-9_+]{5,34}$/.test(rawAccountNumber)) {
+    return res.status(400).json({
+      verified: false,
+      error: 'Account number / IBAN must be 5 to 34 alphanumeric characters without special symbols.',
+    });
+  }
+  if (rawConfirmAccount && rawConfirmAccount !== rawAccountNumber) {
+    return res.status(400).json({
+      verified: false,
+      error: 'Account Number and Confirm Account Number must match.',
+    });
+  }
+  checks.push('Account format & confirmation match verified');
+
+  if (country === 'EU' || /^[A-Z]{2}[0-9]{2}/.test(rawAccountNumber.toUpperCase())) {
+    if (!isValidIbanChecksum(rawAccountNumber)) {
+      return res.status(400).json({
+        verified: false,
+        error: 'IBAN failed ISO 13616 Mod-97 checksum validation.',
+      });
+    }
+    checks.push('ISO 13616 IBAN Mod-97 checksum passed');
+  } else if (country === 'US') {
+    if (!isValidAbaRouting(branchCode)) {
+      return res.status(400).json({
+        verified: false,
+        error: 'US ACH transfers require a valid 9-digit ABA routing number (checksum failed).',
+      });
+    }
+    checks.push('9-digit US ABA routing checksum passed');
+  } else if (country === 'GB') {
+    const sortDigits = branchCode.replace(/\D/g, '');
+    if (!/^\d{6}$/.test(sortDigits) || !/^\d{8}$/.test(rawAccountNumber)) {
+      return res.status(400).json({
+        verified: false,
+        error: 'UK Faster Payments / BACS requires a 6-digit Sort Code and 8-digit account number.',
+      });
+    }
+    checks.push('UK 6-digit Sort Code & 8-digit account verified');
+  } else if (country === 'ZA') {
+    if (!/^\d{6,13}$/.test(rawAccountNumber)) {
+      return res.status(400).json({
+        verified: false,
+        error: 'South African EFT accounts require 6 to 13 numeric digits.',
+      });
+    }
+    if (branchCode && !/^\d{6}$/.test(branchCode)) {
+      return res.status(400).json({
+        verified: false,
+        error: 'South African universal branch codes must be 6 digits (e.g. 250655).',
+      });
+    }
+    checks.push('South African BankservAfrica EFT format verified');
+  }
+
+  if (swiftCode) {
+    if (!/^[A-Z]{4}[A-Z]{2}[A-Z0-9]{2}([A-Z0-9]{3})?$/.test(swiftCode)) {
+      return res.status(400).json({
+        verified: false,
+        error: 'SWIFT / BIC code must be 8 or 11 characters (ISO 9362).',
+      });
+    }
+    checks.push('ISO 9362 SWIFT/BIC validated');
+  }
+
+  let liveGatewayChecked = false;
+  const wiseToken = process.env.WISE_API_TOKEN?.trim();
+  if (wiseToken && /^[A-Z]{2}[0-9]{2}/.test(rawAccountNumber.toUpperCase())) {
+    try {
+      const wiseCheckRes = await fetch(
+        `${getWiseApiBaseUrl()}/v1/validators/iban?iban=${encodeURIComponent(rawAccountNumber.toUpperCase())}`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${wiseToken}`, Accept: 'application/json' },
+          signal: AbortSignal.timeout(6_000),
+        }
+      );
+      if (wiseCheckRes.ok) {
+        const wiseCheckJson = (await wiseCheckRes.json().catch(() => ({}))) as { validation?: string };
+        if (wiseCheckJson.validation === 'fail') {
+          return res.status(400).json({
+            verified: false,
+            error: 'Live EFT gateway rejected the submitted IBAN.',
+          });
+        }
+        liveGatewayChecked = true;
+        checks.push('Live EFT gateway IBAN registry verified');
+      }
+    } catch {
+      // Non-fatal fallback to local ISO checksum already passed
+    }
+  }
+
+  // Optional Supabase persistent update if organizerId UUID + auth header supplied
+  if (persistRequested && organizerId && /^[0-9a-f-]{36}$/i.test(organizerId)) {
+    const adminToken = extractAdminToken(req);
+    const adminSession = adminToken ? verifyAdminSessionToken(adminToken) : null;
+    const authHeader = req.headers.authorization;
+    const bearerJwt =
+      typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+    if (!adminSession && !bearerJwt) {
+      return res.status(401).json({ verified: false, error: 'Authentication required to persist EFT bank verification.' });
+    }
+    if (!adminSession) {
+      const verifiedOrg = await verifySupabaseOrganizerJwt(bearerJwt, organizerId);
+      if (!verifiedOrg) {
+        return res.status(403).json({ verified: false, error: 'Unauthorized to verify banking details for this organizer.' });
+      }
+    }
+
+    const { url } = getActiveSupabaseEnv();
+    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+    if (serviceRoleKey && isSafeHttpsUrl(url)) {
+      await fetch(`${url}/rest/v1/organizer_profiles?id=eq.${encodeURIComponent(organizerId)}`, {
+        method: 'PATCH',
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+          'Content-Type': 'application/json',
+          Prefer: 'return=minimal',
+        },
+        body: JSON.stringify({
+          bank_swift_code: swiftCode || null,
+          bank_country: country,
+          bank_currency: currency,
+          eft_verification_status: 'verified',
+        }),
+        signal: AbortSignal.timeout(5_000),
+      }).catch(() => {});
+    }
+  }
+
+  const directoryMatch =
+    EFT_BANK_DIRECTORY.find(
+      (b) =>
+        b.country === country &&
+        (b.name.toLowerCase().includes(bankName.toLowerCase()) ||
+          bankName.toLowerCase().includes(b.name.toLowerCase()) ||
+          (branchCode && b.universalBranchCode === branchCode))
+    ) || EFT_BANK_DIRECTORY.find((b) => b.country === country);
+
+  return res.json({
+    verified: true,
+    railLabel: directoryMatch?.railLabel || `${country} Bank EFT Clearing`,
+    normalizedAccountNumber: rawAccountNumber.toUpperCase(),
+    normalizedBranchCode: branchCode || directoryMatch?.universalBranchCode || '',
+    normalizedSwiftCode: swiftCode || directoryMatch?.swiftCode || '',
+    country,
+    currency,
+    checks,
+    liveGatewayChecked,
+  });
+});
+
+app.get('/api/eft/settlements/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const caps = getPaymentGatewayCapabilities();
+  return res.json({
+    serverTimeUtc: new Date().toISOString(),
+    settlementBusinessDays: EFT_SETTLEMENT_BUSINESS_DAYS,
+    eft: caps.eft,
+  });
+});
+
+app.post('/api/eft/settlements/sweep', paymentEftLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+
+  const organizerId = sanitizeInputString(req.body?.organizerId, 64);
+  if (!organizerId) {
+    return res.status(400).json({ ok: false, error: 'organizerId is required.' });
+  }
+
+  const adminToken = extractAdminToken(req);
+  const adminSession = adminToken ? verifyAdminSessionToken(adminToken) : null;
+  const authHeader = req.headers.authorization;
+  const bearerJwt =
+    typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+  if (!adminSession && !bearerJwt) {
+    return res.status(401).json({ ok: false, error: 'Authentication required to inspect or sweep T+4 EFT settlements.' });
+  }
+
+  let verifiedOrg: Awaited<ReturnType<typeof verifySupabaseOrganizerJwt>> = null;
+  if (!adminSession) {
+    verifiedOrg = await verifySupabaseOrganizerJwt(bearerJwt, organizerId);
+    if (!verifiedOrg) {
+      return res.status(403).json({ ok: false, error: 'Not authorized to inspect this organizer EFT settlement queue.' });
+    }
+  }
+
+  const { url, anonKey } = getActiveSupabaseEnv();
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  const authKeyForSupabase = serviceRoleKey || bearerJwt;
+
+  const clearedEvents: Array<{ eventId: string; title: string; endDate: string; unlockAtIso: string }> = [];
+  const clearingT4Events: Array<{
+    eventId: string;
+    title: string;
+    endDate: string;
+    unlockAtIso: string;
+    businessDaysRemaining: number;
+  }> = [];
+
+  let walletSummary: {
+    walletBalanceMinor: number;
+    escrowLockedMinor: number;
+    availablePayoutMinor: number;
+    payoutsCompletedMinor: number;
+    bankDetailsConfirmed: boolean;
+  } | null = null;
+
+  if (isSafeHttpsUrl(url) && anonKey && authKeyForSupabase && /^[0-9a-f-]{36}$/i.test(organizerId)) {
+    try {
+      const [eventsRes, walletRes] = await Promise.all([
+        fetch(
+          `${url}/rest/v1/events?organizer_id=eq.${encodeURIComponent(
+            organizerId
+          )}&status=in.(published,sold_out,ended)&select=id,title,status,start_date,end_date,currency`,
+          {
+            headers: {
+              apikey: serviceRoleKey || anonKey,
+              Authorization: `Bearer ${authKeyForSupabase}`,
+            },
+            signal: AbortSignal.timeout(6_000),
+          }
+        ),
+        fetch(`${url}/rest/v1/rpc/get_organizer_wallet_summary`, {
+          method: 'POST',
+          headers: {
+            apikey: serviceRoleKey || anonKey,
+            Authorization: `Bearer ${authKeyForSupabase}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ p_organizer_id: organizerId }),
+          signal: AbortSignal.timeout(6_000),
+        }),
+      ]);
+
+      const nowMs = Date.now();
+      if (eventsRes.ok) {
+        const events = (await eventsRes.json().catch(() => [])) as Array<{
+          id: string;
+          title: string;
+          status: string;
+          start_date?: string;
+          end_date?: string;
+        }>;
+        for (const ev of Array.isArray(events) ? events : []) {
+          const endIso = ev.end_date || ev.start_date;
+          if (!endIso) continue;
+          const endMs = Date.parse(endIso);
+          if (Number.isNaN(endMs)) continue;
+          const isEnded = ev.status === 'ended' || endMs <= nowMs;
+          if (!isEnded) continue;
+          const effectiveEnd = new Date(ev.status === 'ended' && endMs > nowMs ? nowMs : endMs);
+          const unlockDate = addBusinessDaysUtc(effectiveEnd, EFT_SETTLEMENT_BUSINESS_DAYS);
+          if (!unlockDate) continue;
+          if (nowMs >= unlockDate.getTime()) {
+            clearedEvents.push({
+              eventId: ev.id,
+              title: ev.title,
+              endDate: effectiveEnd.toISOString(),
+              unlockAtIso: unlockDate.toISOString(),
+            });
+          } else {
+            const msRemaining = Math.max(0, unlockDate.getTime() - nowMs);
+            clearingT4Events.push({
+              eventId: ev.id,
+              title: ev.title,
+              endDate: effectiveEnd.toISOString(),
+              unlockAtIso: unlockDate.toISOString(),
+              businessDaysRemaining: Math.max(1, Math.ceil(msRemaining / 86_400_000)),
+            });
+          }
+        }
+      }
+
+      if (walletRes.ok) {
+        const summary = (await walletRes.json().catch(() => null)) as Record<string, any> | null;
+        if (summary) {
+          walletSummary = {
+            walletBalanceMinor: Number(summary.walletBalanceMinor || 0),
+            escrowLockedMinor: Number(summary.escrowLockedMinor || 0),
+            availablePayoutMinor: Number(summary.availablePayoutMinor || 0),
+            payoutsCompletedMinor: Number(summary.payoutsCompletedMinor || 0),
+            bankDetailsConfirmed: Boolean(summary.bankDetailsConfirmed),
+          };
+        }
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  return res.json({
+    ok: true,
+    serverTimeUtc: new Date().toISOString(),
+    settlementBusinessDays: EFT_SETTLEMENT_BUSINESS_DAYS,
+    walletSummary: walletSummary || {
+      walletBalanceMinor: 0,
+      escrowLockedMinor: 0,
+      availablePayoutMinor: 0,
+      payoutsCompletedMinor: 0,
+      bankDetailsConfirmed: Boolean(verifiedOrg?.organizer.bankConfirmed),
+    },
+    clearedEvents,
+    clearingT4Events,
+  });
+});
+
+// Cryptographic Bank EFT Clearing Webhook (Wise / EFT Clearing Gateway)
+app.post('/api/webhooks/eft', async (req: Request & { rawBody?: Buffer }, res) => {
+  const webhookSecret = process.env.EFT_WEBHOOK_SECRET?.trim();
+  if (!webhookSecret) {
+    return res.status(503).json({ error: 'EFT_WEBHOOK_SECRET is not configured on the server.' });
+  }
+
+  const sigHeader =
+    (typeof req.headers['x-eft-signature'] === 'string' && req.headers['x-eft-signature'].trim()) ||
+    (typeof req.headers['x-signature-sha256'] === 'string' && req.headers['x-signature-sha256'].trim()) ||
+    '';
+  if (!sigHeader) {
+    return res.status(401).json({ error: 'Missing EFT webhook signature header.' });
+  }
+
+  const rawPayload = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(req.body ?? {});
+  const expectedHex = crypto
+    .createHmac('sha256', webhookSecret)
+    .update(rawPayload)
+    .digest('hex')
+    .toLowerCase();
+  const normalizedSig = sigHeader.replace(/^sha256=/i, '').toLowerCase();
+
+  if (!timingSafeEqualNormalized(normalizedSig, expectedHex)) {
+    return res.status(403).json({ error: 'Invalid EFT webhook HMAC-SHA256 signature.' });
+  }
+
+  const deliveryId =
+    sanitizeInputString(
+      req.body?.deliveryId || req.body?.data?.resource?.id || req.body?.transferReference || req.body?.id,
+      80
+    ) || `eft_${Date.now()}`;
+  const eventType = sanitizeInputString(req.body?.event_type || req.body?.event || 'transfers#state-change', 64);
+  const transferRef = sanitizeInputString(
+    req.body?.transferReference || req.body?.data?.resource?.id || req.body?.reference,
+    80
+  );
+  const rawState = sanitizeInputString(
+    req.body?.status || req.body?.data?.current_state || 'completed',
+    32
+  ).toLowerCase();
+
+  const mappedStatus =
+    rawState === 'outgoing_payment_sent' || rawState === 'completed' || rawState === 'processed'
+      ? 'completed'
+      : rawState === 'bounced_back' || rawState === 'cancelled' || rawState === 'failed' || rawState === 'rejected'
+        ? 'rejected'
+        : 'processing';
+
+  const isFirst = recordPaymentWebhookDelivery(`eft:${deliveryId}:${mappedStatus}`);
+
+  if (isFirst && transferRef) {
+    const { url } = getActiveSupabaseEnv();
+    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+    if (serviceRoleKey && isSafeHttpsUrl(url)) {
+      await fetch(
+        `${url}/rest/v1/payout_requests?transaction_reference=eq.${encodeURIComponent(transferRef)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            apikey: serviceRoleKey,
+            Authorization: `Bearer ${serviceRoleKey}`,
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          },
+          body: JSON.stringify({
+            status: mappedStatus,
+            processed_at: new Date().toISOString(),
+          }),
+          signal: AbortSignal.timeout(6_000),
+        }
+      ).catch(() => {});
+    }
+  }
+
+  return res.status(200).json({
+    received: true,
+    duplicate: !isFirst,
+    event: eventType,
+    status: mappedStatus,
+  });
+});
+
+// Authenticated Organizer EFT Payout Disbursement (T+4 Business-Day Gate -> Wise EFT / Stripe External Bank / M-Pesa B2C)
+app.post('/api/payouts/disburse', paymentEftLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+
+  const organizerId = sanitizeInputString(req.body?.organizerId, 64);
+  if (!organizerId) {
+    return res.status(400).json({ error: 'organizerId is required.' });
+  }
+
+  const amountMinor = Number(req.body?.amountMinor);
+  if (!Number.isInteger(amountMinor) || amountMinor <= 0 || amountMinor > 500_000_000) {
+    return res.status(400).json({ error: 'amountMinor must be a positive integer.' });
+  }
+
+  const currency = sanitizeInputString(req.body?.currency, 8).toUpperCase() || 'ZAR';
+  if (!/^[A-Z]{3}$/.test(currency)) {
+    return res.status(400).json({ error: 'currency must be a 3-letter ISO currency code.' });
+  }
+
+  const adminToken = extractAdminToken(req);
+  const adminSession = adminToken ? verifyAdminSessionToken(adminToken) : null;
+  let verifiedOrganizer: Awaited<ReturnType<typeof verifySupabaseOrganizerJwt>> = null;
+
+  if (!adminSession) {
+    const authHeader = req.headers.authorization;
+    const bearerJwt =
+      typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!bearerJwt) {
+      return res.status(401).json({ error: 'Authentication required to disburse organizer payouts.' });
+    }
+    verifiedOrganizer = await verifySupabaseOrganizerJwt(bearerJwt, organizerId);
+    if (!verifiedOrganizer) {
+      return res.status(403).json({
+        error: 'Not authorized to initiate a payout transfer for this organizer account.',
+      });
+    }
+  }
+
+  // Enforce T+4 Business-Day settlement hold when eventEndDates are provided
+  const rawEventEndDates = Array.isArray(req.body?.eventEndDates)
+    ? req.body.eventEndDates.filter((d: unknown): d is string => typeof d === 'string' && d.trim().length > 0)
+    : [];
+  if (rawEventEndDates.length > 0) {
+    const nowMs = Date.now();
+    const anyCleared = rawEventEndDates.some((iso: string) => {
+      const unlockAt = addBusinessDaysUtc(iso, EFT_SETTLEMENT_BUSINESS_DAYS);
+      return unlockAt !== null && Date.parse(iso) <= nowMs && nowMs >= unlockAt.getTime();
+    });
+    if (!anyCleared) {
+      return res.status(409).json({
+        code: 'EFT_T4_HOLD_ACTIVE',
+        error:
+          'Funds are still inside the mandatory 4-business-day post-event EFT clearing window and cannot be disbursed yet.',
+      });
+    }
+  }
+
+  const bankName = sanitizeInputString(
+    verifiedOrganizer?.organizer.bankName || req.body?.bankName,
+    100
+  );
+  const accountNumber = sanitizeInputString(
+    verifiedOrganizer?.organizer.accountNumber || req.body?.accountNumber,
+    40
+  ).replace(/\s+/g, '');
+  const accountHolder = sanitizeInputString(
+    verifiedOrganizer?.organizer.accountHolder || req.body?.accountHolder,
+    120
+  );
+  const branchCode = sanitizeInputString(
+    verifiedOrganizer?.organizer.branchCode || req.body?.branchCode,
+    24
+  ).replace(/\s+/g, '');
+  const swiftCode = sanitizeInputString(
+    verifiedOrganizer?.organizer.swiftCode || req.body?.swiftCode,
+    16
+  ).replace(/\s+/g, '').toUpperCase();
+  const country =
+    sanitizeInputString(verifiedOrganizer?.organizer.country || req.body?.country, 4).toUpperCase() ||
+    (currency === 'KES' ? 'KE' : currency === 'NGN' ? 'NG' : currency === 'USD' ? 'US' : 'ZA');
+  const payoutRequestId = sanitizeInputString(req.body?.payoutRequestId, 64);
+  const stripeAccountId = sanitizeInputString(req.body?.stripeAccountId, 64);
+
+  if (!bankName || !/^[A-Za-z0-9_+]{5,40}$/.test(accountNumber) || !accountHolder) {
+    return res.status(400).json({
+      error: 'Confirmed destination details (bankName, accountHolder, and accountNumber) are required for EFT payouts.',
+    });
+  }
+
+  const caps = getPaymentGatewayCapabilities();
+  if (!caps.payouts.enabled) {
+    return res.status(503).json({
+      code: 'PAYOUT_PSP_NOT_CONFIGURED',
+      queued: true,
+      requiredEnvVars: [
+        'WISE_API_TOKEN',
+        'WISE_PROFILE_ID',
+        'STRIPE_SECRET_KEY',
+        'MPESA_CONSUMER_KEY',
+        'MPESA_CONSUMER_SECRET',
+        'MPESA_SHORTCODE',
+        'MPESA_B2C_INITIATOR_NAME',
+        'MPESA_B2C_SECURITY_CREDENTIAL',
+      ],
+      error:
+        'Live EFT gateway secrets are not configured. Payout is recorded in Supabase until WISE_API_TOKEN + WISE_PROFILE_ID, STRIPE_SECRET_KEY, or M-Pesa B2C credentials are added in Settings > Secrets.',
+    });
+  }
+
+  const payoutReference = `PO-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  const publicBase = resolvePublicBaseUrl(req) || 'https://nexora.events';
+
+  try {
+    let transferProvider: 'wise' | 'stripe' | 'mpesa' | null = null;
+    let payoutRail: 'eft' | 'stripe_connect' | 'mpesa_b2c' = 'eft';
+    let transferCode = payoutReference;
+
+    const wantsMpesaPayout =
+      currency === 'KES' &&
+      (bankName.toLowerCase().includes('mpesa') || bankName.toLowerCase().includes('m-pesa'));
+
+    if (wantsMpesaPayout && caps.payouts.mpesa) {
+      const mpesaPhone = normalizeMpesaPhone(accountNumber);
+      if (!mpesaPhone) {
+        return res.status(400).json({
+          error: 'Provide a valid M-Pesa phone number (e.g. 254712345678) as the payout account number for M-Pesa B2C settlement.',
+        });
+      }
+
+      transferProvider = 'mpesa';
+      payoutRail = 'mpesa_b2c';
+      const accessToken = await getMpesaAccessToken();
+      const shortcode = process.env.MPESA_SHORTCODE!.trim();
+      const initiatorName = process.env.MPESA_B2C_INITIATOR_NAME!.trim();
+      const securityCredential = process.env.MPESA_B2C_SECURITY_CREDENTIAL!.trim();
+      const b2cBaseUrl =
+        process.env.MPESA_ENV?.trim().toLowerCase() === 'production'
+          ? 'https://api.safaricom.co.ke'
+          : 'https://sandbox.safaricom.co.ke';
+      const majorAmount = Math.max(10, Math.round(minorToMajorAmount(amountMinor, currency)));
+
+      const b2cRes = await fetch(`${b2cBaseUrl}/mpesa/b2c/v1/paymentrequest`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          InitiatorName: initiatorName,
+          SecurityCredential: securityCredential,
+          CommandID: 'BusinessPayment',
+          Amount: majorAmount,
+          PartyA: shortcode,
+          PartyB: mpesaPhone,
+          Remarks: `NEXORA organizer payout ${payoutReference}`,
+          QueueTimeOutURL: `${publicBase}/api/webhooks/mpesa`,
+          ResultURL: `${publicBase}/api/webhooks/mpesa`,
+          Occasion: payoutReference,
+        }),
+        signal: AbortSignal.timeout(12_000),
+      });
+
+      const b2cJson = (await b2cRes.json().catch(() => ({}))) as {
+        ResponseCode?: string;
+        ConversationID?: string;
+        OriginatorConversationID?: string;
+        errorMessage?: string;
+        ResponseDescription?: string;
+      };
+
+      if (!b2cRes.ok || b2cJson.ResponseCode !== '0') {
+        return res.status(502).json({
+          error: sanitizeInputString(b2cJson.errorMessage || b2cJson.ResponseDescription || 'M-Pesa B2C payout failed.', 180),
+        });
+      }
+
+      transferCode = b2cJson.ConversationID || b2cJson.OriginatorConversationID || payoutReference;
+    } else if (caps.payouts.wise) {
+      // Live Wise Platform Bank EFT Execution (Quote -> Recipient -> Transfer -> Fund)
+      transferProvider = 'wise';
+      payoutRail = 'eft';
+      const wiseToken = process.env.WISE_API_TOKEN!.trim();
+      const wiseProfileId = process.env.WISE_PROFILE_ID!.trim();
+      const wiseBase = getWiseApiBaseUrl();
+      const majorAmount = minorToMajorAmount(amountMinor, currency);
+
+      const quoteRes = await fetch(`${wiseBase}/v3/profiles/${encodeURIComponent(wiseProfileId)}/quotes`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${wiseToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          sourceCurrency: currency,
+          targetCurrency: currency,
+          targetAmount: majorAmount,
+          payOut: 'BANK_TRANSFER',
+        }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      const quoteJson = (await quoteRes.json().catch(() => ({}))) as { id?: string; errors?: Array<{ message?: string }> };
+      if (!quoteRes.ok || !quoteJson.id) {
+        return res.status(502).json({
+          error: sanitizeInputString(quoteJson.errors?.[0]?.message || 'Wise EFT quote initialization failed.', 180),
+        });
+      }
+
+      const recipientDetails: Record<string, string> = {
+        legalType: 'BUSINESS',
+        accountNumber,
+      };
+      if (branchCode) recipientDetails.branchCode = branchCode;
+      if (swiftCode) recipientDetails.swiftCode = swiftCode;
+
+      const recipientType =
+        currency === 'ZAR'
+          ? 'south_africa'
+          : currency === 'KES'
+            ? 'kenya'
+            : currency === 'NGN'
+              ? 'nigeria'
+              : currency === 'GBP'
+                ? 'sort_code'
+                : currency === 'EUR'
+                  ? 'iban'
+                  : 'aba';
+
+      const recipientRes = await fetch(`${wiseBase}/v1/accounts`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${wiseToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          profile: Number(wiseProfileId) || wiseProfileId,
+          accountHolderName: accountHolder,
+          currency,
+          type: recipientType,
+          details: recipientDetails,
+        }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      const recipientJson = (await recipientRes.json().catch(() => ({}))) as { id?: number | string; errors?: Array<{ message?: string }> };
+      if (!recipientRes.ok || !recipientJson.id) {
+        return res.status(502).json({
+          error: sanitizeInputString(recipientJson.errors?.[0]?.message || 'Wise EFT recipient registration failed.', 180),
+        });
+      }
+
+      const txCreateRes = await fetch(`${wiseBase}/v1/transfers`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${wiseToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          targetAccount: recipientJson.id,
+          quoteUuid: quoteJson.id,
+          customerTransactionId: crypto.randomUUID(),
+          details: {
+            reference: payoutReference,
+            transferPurpose: 'verification.transfers.purpose.pay.bills',
+            sourceOfFunds: 'verification.source.of.funds.other',
+          },
+        }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      const txCreateJson = (await txCreateRes.json().catch(() => ({}))) as { id?: number | string; errors?: Array<{ message?: string }> };
+      if (!txCreateRes.ok || !txCreateJson.id) {
+        return res.status(502).json({
+          error: sanitizeInputString(txCreateJson.errors?.[0]?.message || 'Wise EFT transfer creation failed.', 180),
+        });
+      }
+
+      const fundRes = await fetch(
+        `${wiseBase}/v3/profiles/${encodeURIComponent(wiseProfileId)}/transfers/${encodeURIComponent(
+          String(txCreateJson.id)
+        )}/payments`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${wiseToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({ type: 'BALANCE' }),
+          signal: AbortSignal.timeout(12_000),
+        }
+      );
+      const fundJson = (await fundRes.json().catch(() => ({}))) as { status?: string; errorMessage?: string };
+      if (!fundRes.ok) {
+        return res.status(502).json({
+          error: sanitizeInputString(fundJson.errorMessage || 'Wise EFT balance funding failed.', 180),
+        });
+      }
+
+      transferCode = `WISE-${txCreateJson.id}`;
+    } else if (caps.payouts.stripe) {
+      transferProvider = 'stripe';
+      payoutRail = 'stripe_connect';
+      const stripeKey = process.env.STRIPE_SECRET_KEY!.trim();
+
+      let targetStripeAccount = stripeAccountId.startsWith('acct_')
+        ? stripeAccountId
+        : accountNumber.startsWith('acct_')
+          ? accountNumber
+          : '';
+
+      // If standard EFT bank account details are provided without an acct_..., provision recipient bank account on Stripe Connect
+      if (!targetStripeAccount) {
+        const acctForm = new URLSearchParams();
+        acctForm.set('type', 'custom');
+        acctForm.set('country', country);
+        acctForm.set('capabilities[transfers][requested]', 'true');
+        acctForm.set('business_type', 'company');
+        acctForm.set('company[name]', accountHolder);
+        acctForm.set('external_account[object]', 'bank_account');
+        acctForm.set('external_account[country]', country);
+        acctForm.set('external_account[currency]', currency.toLowerCase());
+        acctForm.set('external_account[account_holder_name]', accountHolder);
+        acctForm.set('external_account[account_number]', accountNumber);
+        if (branchCode) acctForm.set('external_account[routing_number]', branchCode);
+        acctForm.set('metadata[organizerId]', organizerId);
+        acctForm.set('metadata[bankName]', bankName);
+
+        const acctRes = await fetch('https://api.stripe.com/v1/accounts', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${stripeKey}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+          },
+          body: acctForm.toString(),
+          signal: AbortSignal.timeout(12_000),
+        });
+        const acctJson = (await acctRes.json().catch(() => ({}))) as {
+          id?: string;
+          error?: { message?: string };
+        };
+        if (!acctRes.ok || !acctJson.id) {
+          return res.status(400).json({
+            error: sanitizeInputString(
+              acctJson.error?.message ||
+                'Unable to register bank account on Stripe Connect for EFT disbursement.',
+              180
+            ),
+          });
+        }
+        targetStripeAccount = acctJson.id;
+      }
+
+      const form = new URLSearchParams();
+      form.set('amount', String(amountMinor));
+      form.set('currency', currency.toLowerCase());
+      form.set('destination', targetStripeAccount);
+      form.set('transfer_group', payoutReference);
+      form.set('description', `NEXORA T+4 EFT settlement for ${organizerId}`);
+
+      const txRes = await fetch('https://api.stripe.com/v1/transfers', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${stripeKey}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: form.toString(),
+        signal: AbortSignal.timeout(12_000),
+      });
+      const txJson = (await txRes.json().catch(() => ({}))) as {
+        id?: string;
+        error?: { message?: string };
+      };
+      if (!txRes.ok || !txJson.id) {
+        return res.status(502).json({
+          error: sanitizeInputString(txJson.error?.message || 'Stripe bank transfer initiation failed.', 180),
+        });
+      }
+      transferCode = txJson.id;
+    } else {
+      return res.status(503).json({
+        code: 'PAYOUT_PSP_NOT_CONFIGURED',
+        queued: true,
+        requiredEnvVars: wantsMpesaPayout
+          ? ['MPESA_CONSUMER_KEY', 'MPESA_CONSUMER_SECRET', 'MPESA_SHORTCODE', 'MPESA_B2C_INITIATOR_NAME', 'MPESA_B2C_SECURITY_CREDENTIAL']
+          : ['WISE_API_TOKEN', 'WISE_PROFILE_ID', 'STRIPE_SECRET_KEY'],
+        error: wantsMpesaPayout
+          ? 'M-Pesa B2C payout credentials are not configured in Settings > Secrets.'
+          : 'Live bank EFT gateway credentials (WISE_API_TOKEN / WISE_PROFILE_ID or STRIPE_SECRET_KEY) are not configured in Settings > Secrets.',
+      });
+    }
+
+    // Best-effort status sync to Supabase if privileged service role key is set
+    const { url } = getActiveSupabaseEnv();
+    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+    if (serviceRoleKey && payoutRequestId && /^[0-9a-f-]{36}$/i.test(payoutRequestId) && isSafeHttpsUrl(url)) {
+      await fetch(`${url}/rest/v1/payout_requests?id=eq.${encodeURIComponent(payoutRequestId)}`, {
+        method: 'PATCH',
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+          'Content-Type': 'application/json',
+          Prefer: 'return=minimal',
+        },
+        body: JSON.stringify({
+          status: 'processing',
+          transaction_reference: transferCode,
+          processed_at: new Date().toISOString(),
+        }),
+        signal: AbortSignal.timeout(6_000),
+      }).catch(() => {});
+    }
+
+    return res.json({
+      disbursed: true,
+      provider: transferProvider,
+      payoutRail,
+      transferReference: transferCode,
+      status: 'processing',
+      amountMinor,
+      currency,
+    });
+  } catch (err: any) {
+    console.error('Payout transfer error:', err?.message || err);
+    return res.status(502).json({ error: 'Unable to complete bank EFT transfer request with payment gateway.' });
   }
 });
 
