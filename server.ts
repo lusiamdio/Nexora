@@ -2014,11 +2014,27 @@ app.get('/api/mailerlite/groups', requireAdminAuth, async (_req, res) => {
 // -------------------------------------------------------------
 // 9B. Zernio Server-Side Gateway (@zernio/node SDK)
 // -------------------------------------------------------------
+function normalizeZernioBaseUrl(raw?: string): { baseUrl: string; normalizedFromTypo: boolean } {
+  const trimmed = (raw?.trim() || 'https://zernio.com/api/v1').replace(/\/+$/, '');
+  if (!isSafeHttpsUrl(trimmed)) {
+    return { baseUrl: 'https://zernio.com/api/v1', normalizedFromTypo: false };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'api.zenio.com' || host === 'zenio.com' || host === 'www.zenio.com') {
+      return { baseUrl: 'https://zernio.com/api/v1', normalizedFromTypo: true };
+    }
+  } catch {
+    return { baseUrl: 'https://zernio.com/api/v1', normalizedFromTypo: false };
+  }
+  return { baseUrl: trimmed, normalizedFromTypo: false };
+}
+
 function getZernioConfig(): { apiKey: string; baseUrl: string; sdkBaseUrl: string; accountId: string } | null {
   const apiKey = process.env.ZERNIO_API_KEY?.trim() || '';
   if (!apiKey) return null;
-  const rawBaseUrl = (process.env.ZERNIO_BASE_URL?.trim() || 'https://zernio.com/api/v1').replace(/\/+$/, '');
-  const baseUrl = isSafeHttpsUrl(rawBaseUrl) ? rawBaseUrl : 'https://zernio.com/api/v1';
+  const { baseUrl } = normalizeZernioBaseUrl(process.env.ZERNIO_BASE_URL);
   const sdkBaseUrl = baseUrl.replace(/\/v1$/i, '') || 'https://zernio.com/api';
   const accountId = process.env.ZERNIO_ACCOUNT_ID?.trim() || '';
   return { apiKey, baseUrl, sdkBaseUrl, accountId };
@@ -2074,14 +2090,14 @@ async function resolveZernioAccountId(
 
 app.get('/api/zernio/status', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const rawBaseUrl = (process.env.ZERNIO_BASE_URL?.trim() || 'https://zernio.com/api/v1').replace(/\/+$/, '');
-  const baseUrl = isSafeHttpsUrl(rawBaseUrl) ? rawBaseUrl : 'https://zernio.com/api/v1';
+  const { baseUrl, normalizedFromTypo } = normalizeZernioBaseUrl(process.env.ZERNIO_BASE_URL);
   return res.json({
     configured: Boolean(process.env.ZERNIO_API_KEY?.trim()),
     sdkInstalled: true,
     accountIdConfigured: Boolean(process.env.ZERNIO_ACCOUNT_ID?.trim()),
     webhookConfigured: Boolean(process.env.ZERNIO_WEBHOOK_SECRET?.trim()),
     baseUrl,
+    ...(normalizedFromTypo ? { baseUrlNormalizedFromTypo: true } : {}),
   });
 });
 

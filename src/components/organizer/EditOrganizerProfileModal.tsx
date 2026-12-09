@@ -179,16 +179,23 @@ export const EditOrganizerProfileModal: React.FC<EditOrganizerProfileModalProps>
       },
     };
 
-    setTimeout(() => {
-      const result = store.updateOrganizerProfile(organizer.id, updates);
-      setSaving(false);
-      if (result) {
-        onSaved(result);
-        onClose();
-      } else {
-        setErrorMsg('Failed to persist profile changes. Please try again.');
+    void (async () => {
+      try {
+        const syncRes = await store.updateOrganizerProfileAsync(organizer.id, updates);
+        if (syncRes.error) {
+          setErrorMsg(syncRes.error);
+          return;
+        }
+        if (syncRes.organizer) {
+          onSaved(syncRes.organizer);
+          onClose();
+        } else {
+          setErrorMsg('Failed to persist profile changes. Please try again.');
+        }
+      } finally {
+        setSaving(false);
       }
-    }, 400);
+    })();
   };
 
   return (

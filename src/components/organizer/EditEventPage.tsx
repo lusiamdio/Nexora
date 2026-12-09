@@ -128,7 +128,7 @@ export const EditEventPage: React.FC<EditEventPageProps> = ({
   };
 
   // Submit Handler
-  const handleSubmit = (e?: React.FormEvent) => {
+  const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     setIsSaving(true);
 
@@ -137,7 +137,7 @@ export const EditEventPage: React.FC<EditEventPageProps> = ({
       tickets[0]?.priceMinor || 0
     );
 
-    const updated = store.updateEvent(event.id, {
+    const res = await store.updateEventAsync(event.id, {
       title,
       shortSummary,
       description,
@@ -163,13 +163,14 @@ export const EditEventPage: React.FC<EditEventPageProps> = ({
       minPriceMinor,
     });
 
-    setTimeout(() => {
-      setIsSaving(false);
-      setSaveFeedback('Event changes published successfully to live platform.');
-      if (updated) {
-        onSave(updated);
-      }
-    }, 400);
+    setIsSaving(false);
+    if (!res.success || !res.event) {
+      setSaveFeedback(res.error || 'Failed to save event changes to Supabase.');
+      return;
+    }
+
+    setSaveFeedback('Event changes published successfully to live platform.');
+    onSave(res.event);
   };
 
   return (

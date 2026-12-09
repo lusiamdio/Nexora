@@ -63,6 +63,15 @@ import {
   fetchOrdersAndTicketsFromSupabase,
   transferTicketInSupabase,
   checkInTicketInSupabase,
+  fetchEventsFromSupabase,
+  fetchOrganizerProfilesFromSupabase,
+  ensureOrganizerProfileInSupabase,
+  updateOrganizerProfileInSupabase,
+  publishEventInSupabase,
+  updateEventInSupabase,
+  deleteEventInSupabase,
+  isSupabaseConfigured,
+  isValidUuid,
 } from './supabase';
 
 const STORAGE_KEY_PREFIX = 'nexora_db_v6_';
@@ -1130,6 +1139,90 @@ class NexoraStore {
     return created;
   }
 
+  public async createEventAsync(
+    newEvent: Omit<Event, 'id' | 'minPriceMinor'>,
+    options?: {
+      bankDetails?: {
+        bankName: string;
+        accountHolder: string;
+        accountNumber: string;
+        confirmAccountNumber: string;
+        branchCode?: string;
+        accountType?: string;
+        confirmed: boolean;
+      };
+    }
+  ): Promise<{ success: boolean; event?: Event; supabaseSynced?: boolean; error?: string }> {
+    if (isSupabaseConfigured()) {
+      const matchedOrg = this.getOrganizer(newEvent.organizer.id);
+      const dbRes = await publishEventInSupabase(newEvent, {
+        organizerProfile: matchedOrg,
+        bankDetails: options?.bankDetails,
+      });
+
+      if (!dbRes.synced || !dbRes.event) {
+        return {
+          success: false,
+          supabaseSynced: false,
+          error: dbRes.error || 'Unable to publish event to Supabase.',
+        };
+      }
+
+      if (dbRes.organizer) {
+        this.mergeSyncedOrganizerProfile(dbRes.organizer, newEvent.organizer.id);
+      }
+
+      this.events = [
+        dbRes.event,
+        ...this.events.filter((e) => e.id !== dbRes.event!.id && e.slug !== dbRes.event!.slug),
+      ];
+      saveToStorage('events', this.events);
+
+      this.logActivity({
+        type: 'session',
+        title: dbRes.event.status === 'published' ? 'New Event Published Live' : 'Event Draft Saved',
+        description: `Event "${dbRes.event.title}" synced to Supabase with ${dbRes.event.tickets.length} ticket tiers`,
+        actor: dbRes.event.organizer.name,
+      });
+
+      return { success: true, event: dbRes.event, supabaseSynced: true };
+    }
+
+    const created = this.createEvent(newEvent);
+    return { success: true, event: created, supabaseSynced: false };
+  }
+
+  public async hydrateCatalogFromSupabase(): Promise<boolean> {
+    if (!isSupabaseConfigured()) return false;
+
+    const remoteOrgs = await fetchOrganizerProfilesFromSupabase();
+    if (Array.isArray(remoteOrgs) && remoteOrgs.length > 0) {
+      for (const remoteOrg of remoteOrgs) {
+        this.mergeSyncedOrganizerProfile(remoteOrg);
+      }
+    }
+
+    const orgLookup = new Map<string, OrganizerProfile>(
+      this.organizers.map((o) => [o.id, o])
+    );
+
+    const remoteEvents = await fetchEventsFromSupabase(orgLookup);
+    if (!remoteEvents) return false;
+
+    const remoteIds = new Set(remoteEvents.map((e) => e.id));
+    const remoteSlugs = new Set(remoteEvents.map((e) => e.slug));
+
+    const retainedLocal = this.events.filter((e) => {
+      if (remoteIds.has(e.id) || remoteSlugs.has(e.slug)) return false;
+      // Preserve built-in showcase catalog items and purely local unsynced items
+      return SHOWCASE_EVENT_IDS.has(e.id) || !isValidUuid(e.id);
+    });
+
+    this.events = [...remoteEvents, ...retainedLocal];
+    saveToStorage('events', this.events);
+    return true;
+  }
+
   public updateEvent(eventId: string, updates: Partial<Event>): Event | null {
     const idx = this.events.findIndex(e => e.id === eventId);
     if (idx === -1) return null;
@@ -1149,6 +1242,18 @@ class NexoraStore {
     this.events[idx] = updated;
     saveToStorage('events', this.events);
 
+    if (isValidUuid(eventId)) {
+      void updateEventInSupabase(eventId, updates).then((res) => {
+        if (res.synced && res.event) {
+          const i = this.events.findIndex((e) => e.id === eventId);
+          if (i !== -1) {
+            this.events[i] = res.event;
+            saveToStorage('events', this.events);
+          }
+        }
+      });
+    }
+
     this.logActivity({
       type: 'session',
       title: 'Event Updated',
@@ -1159,12 +1264,41 @@ class NexoraStore {
     return updated;
   }
 
+  public async updateEventAsync(
+    eventId: string,
+    updates: Partial<Event>
+  ): Promise<{ success: boolean; event?: Event; error?: string }> {
+    const localUpdated = this.updateEvent(eventId, updates);
+    if (!localUpdated) {
+      return { success: false, error: 'Event not found.' };
+    }
+    if (isSupabaseConfigured() && isValidUuid(eventId)) {
+      const res = await updateEventInSupabase(eventId, updates);
+      if (!res.synced) {
+        return { success: false, event: localUpdated, error: res.error || 'Failed to update event in Supabase.' };
+      }
+      if (res.event) {
+        const idx = this.events.findIndex((e) => e.id === eventId);
+        if (idx !== -1) {
+          this.events[idx] = res.event;
+          saveToStorage('events', this.events);
+        }
+        return { success: true, event: res.event };
+      }
+    }
+    return { success: true, event: localUpdated };
+  }
+
   public deleteEvent(eventId: string): boolean {
     const idx = this.events.findIndex(e => e.id === eventId);
     if (idx === -1) return false;
     const deleted = this.events[idx];
     this.events = this.events.filter(e => e.id !== eventId);
     saveToStorage('events', this.events);
+
+    if (isValidUuid(eventId)) {
+      void deleteEventInSupabase(eventId);
+    }
 
     this.logActivity({
       type: 'session',
@@ -1174,6 +1308,28 @@ class NexoraStore {
     });
 
     return true;
+  }
+
+  public async deleteEventAsync(eventId: string): Promise<{ success: boolean; error?: string }> {
+    if (isSupabaseConfigured() && isValidUuid(eventId)) {
+      const res = await deleteEventInSupabase(eventId);
+      if (!res.synced) {
+        return { success: false, error: res.error || 'Unable to delete event from Supabase.' };
+      }
+    }
+    const idx = this.events.findIndex((e) => e.id === eventId);
+    if (idx !== -1) {
+      const deleted = this.events[idx];
+      this.events = this.events.filter((e) => e.id !== eventId);
+      saveToStorage('events', this.events);
+      this.logActivity({
+        type: 'session',
+        title: 'Event Deleted',
+        description: `Event "${deleted.title}" was permanently removed from portfolio`,
+        actor: deleted.organizer.name,
+      });
+    }
+    return { success: true };
   }
 
   public cancelEvent(eventId: string, reason?: string): Event | null {
@@ -2751,6 +2907,116 @@ class NexoraStore {
     });
 
     return updated;
+  }
+
+  private mergeSyncedOrganizerProfile(remoteOrg: OrganizerProfile, replacedLocalOrgId?: string): OrganizerProfile {
+    const emailLower = remoteOrg.email.trim().toLowerCase();
+    const matchIdx = this.organizers.findIndex(
+      (o) =>
+        o.id === remoteOrg.id ||
+        (replacedLocalOrgId && o.id === replacedLocalOrgId) ||
+        (emailLower && o.email.trim().toLowerCase() === emailLower && !isValidUuid(o.id))
+    );
+
+    const oldId = matchIdx !== -1 ? this.organizers[matchIdx].id : replacedLocalOrgId;
+    if (matchIdx !== -1) {
+      this.organizers[matchIdx] = {
+        ...this.organizers[matchIdx],
+        ...remoteOrg,
+        bankDetails: {
+          ...this.organizers[matchIdx].bankDetails,
+          ...remoteOrg.bankDetails,
+        },
+      };
+    } else {
+      this.organizers.unshift(remoteOrg);
+    }
+
+    this.organizers = this.organizers.filter((o, idx) => {
+      if (o.id === remoteOrg.id) return idx === this.organizers.findIndex((x) => x.id === remoteOrg.id);
+      if (emailLower && o.email.trim().toLowerCase() === emailLower && !isValidUuid(o.id)) return false;
+      return true;
+    });
+    saveToStorage('organizers', this.organizers);
+
+    if (
+      this.currentUser &&
+      (this.currentUser.organizationId === oldId ||
+        (emailLower && this.currentUser.email.trim().toLowerCase() === emailLower && this.currentUser.role !== 'attendee'))
+    ) {
+      this.currentUser = {
+        ...this.currentUser,
+        organizationId: remoteOrg.id,
+      };
+      saveToStorage('auth_user', this.currentUser);
+    }
+
+    if (oldId && oldId !== remoteOrg.id) {
+      this.events = this.events.map((ev) =>
+        ev.organizer.id === oldId
+          ? {
+              ...ev,
+              organizer: {
+                ...ev.organizer,
+                id: remoteOrg.id,
+                name: remoteOrg.name,
+                verified: remoteOrg.verified,
+              },
+            }
+          : ev
+      );
+      saveToStorage('events', this.events);
+    }
+
+    return this.getOrganizer(remoteOrg.id) || remoteOrg;
+  }
+
+  public async ensureOrganizerProfileAsync(user?: AuthUser | null): Promise<OrganizerProfile | null> {
+    const activeUser = user || this.currentUser;
+    if (isSupabaseConfigured()) {
+      const localExisting = activeUser ? this.ensureOrganizerForUser(activeUser) : this.organizers[0];
+      const res = await ensureOrganizerProfileInSupabase({
+        organizerId: localExisting?.id,
+        name: localExisting?.name || (activeUser?.name ? `${activeUser.name} Events` : undefined),
+        legalEntityName: localExisting?.legalEntityName,
+        email: localExisting?.email || activeUser?.email,
+        phone: localExisting?.phone || activeUser?.phone,
+        country: localExisting?.country || activeUser?.country,
+        city: localExisting?.city || activeUser?.city,
+      });
+      if (res.synced && res.organizer) {
+        return this.mergeSyncedOrganizerProfile(res.organizer, localExisting?.id);
+      }
+    }
+    return activeUser ? this.ensureOrganizerForUser(activeUser) : this.organizers[0] || null;
+  }
+
+  public async updateOrganizerProfileAsync(
+    organizerId: string,
+    updates: Partial<OrganizerProfile>
+  ): Promise<{ synced: boolean; organizer: OrganizerProfile | null; error?: string }> {
+    const localResult = this.updateOrganizerProfile(organizerId, updates);
+
+    if (isSupabaseConfigured()) {
+      const res = await updateOrganizerProfileInSupabase(
+        organizerId,
+        updates,
+        this.currentUser || undefined
+      );
+      if (!res.synced) {
+        return {
+          synced: false,
+          organizer: localResult,
+          error: res.error || 'Failed to sync organizer profile with Supabase.',
+        };
+      }
+      if (res.organizer) {
+        const merged = this.mergeSyncedOrganizerProfile(res.organizer, organizerId);
+        return { synced: true, organizer: merged };
+      }
+    }
+
+    return { synced: false, organizer: localResult };
   }
 
   // Third-Party Integrations

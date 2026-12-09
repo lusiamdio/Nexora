@@ -1,5 +1,5 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import type { Order, Ticket } from '../types';
+import type { Event, EventCategory, EventFormat, Order, OrganizerProfile, Ticket, TicketTier } from '../types';
 import { isSafeHttpsUrl, safeJsonParse, sanitizeSelfSignupRole } from './security';
 
 // Retrieve credentials with priority:
@@ -344,10 +344,195 @@ export async function updateLaunchGateInSupabase(countryCode: string, updates: R
   }
 }
 
+const VALID_EVENT_CATEGORIES = new Set<EventCategory>([
+  'Concerts & Music',
+  'Tech & Innovation',
+  'Food & Wine',
+  'Arts & Culture',
+  'Business & Summits',
+  'Sports & Wellness',
+  'Nightlife & Parties',
+  'Faith & Community',
+]);
+
+function normalizeEventCategory(category?: string): EventCategory {
+  if (category && VALID_EVENT_CATEGORIES.has(category as EventCategory)) {
+    return category as EventCategory;
+  }
+  return 'Tech & Innovation';
+}
+
+function normalizeEventFormat(format?: string): EventFormat {
+  if (format === 'online' || format === 'hybrid' || format === 'in_person') {
+    return format;
+  }
+  return 'in_person';
+}
+
+function sanitizeEventMediaUrl(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/') || trimmed.startsWith('data:image/')) {
+    return trimmed;
+  }
+  if (isSafeHttpsUrl(trimmed)) {
+    return trimmed;
+  }
+  return '';
+}
+
+export function mapSupabaseOrganizerRow(row: any): OrganizerProfile {
+  return {
+    id: String(row.id),
+    name: String(row.name || 'Nexora Organizer'),
+    legalEntityName: String(row.legal_entity_name || row.name || ''),
+    email: String(row.email || ''),
+    phone: String(row.phone || ''),
+    country: String(row.country || 'ZA'),
+    city: String(row.city || ''),
+    address: row.address ? String(row.address) : undefined,
+    bio: row.bio ? String(row.bio) : undefined,
+    website: row.website ? String(row.website) : undefined,
+    logoUrl: row.logo_url ? sanitizeEventMediaUrl(String(row.logo_url)) || undefined : undefined,
+    bannerUrl: row.banner_url ? sanitizeEventMediaUrl(String(row.banner_url)) || undefined : undefined,
+    taxNumber: row.tax_number ? String(row.tax_number) : undefined,
+    socialLinks: row.social_links && typeof row.social_links === 'object' ? row.social_links : undefined,
+    verified: Boolean(row.verified),
+    verificationStatus: (row.verification_status || 'unverified') as OrganizerProfile['verificationStatus'],
+    verificationDocName: row.verification_doc_name ? String(row.verification_doc_name) : undefined,
+    subscriptionPlan: (row.subscription_plan || 'growth') as OrganizerProfile['subscriptionPlan'],
+    commissionRate: Number(row.commission_rate ?? 0.05),
+    bankDetails: {
+      bankName: String(row.bank_name || ''),
+      accountNumber: String(row.bank_account_number || ''),
+      accountHolder: String(row.bank_account_holder || ''),
+      branchCode: row.bank_branch_code ? String(row.bank_branch_code) : undefined,
+      accountType: row.bank_account_type ? String(row.bank_account_type) : 'Business Cheque',
+      confirmed: Boolean(row.bank_details_confirmed),
+      confirmedAt: row.bank_details_confirmed_at ? String(row.bank_details_confirmed_at) : undefined,
+    },
+  };
+}
+
+function mapSupabaseTierRow(t: any): TicketTier {
+  const capacity = Number(t.capacity || 0);
+  const sold = Number(t.sold_count || 0);
+  const reserved = Number(t.reserved_count || 0);
+  return {
+    id: String(t.id),
+    eventId: String(t.event_id),
+    name: String(t.name || 'General Admission'),
+    description: String(t.description || ''),
+    priceMinor: Number(t.price_minor || 0),
+    currency: String(t.currency || 'ZAR'),
+    capacity,
+    remaining: Math.max(0, capacity - sold - reserved),
+    minPerOrder: Number(t.min_per_order || 1),
+    maxPerOrder: Number(t.max_per_order || 10),
+    salesStart: String(t.sales_start || new Date().toISOString()),
+    salesEnd: String(t.sales_end || new Date().toISOString()),
+    status: (t.status || 'active') as TicketTier['status'],
+  };
+}
+
+export function mapSupabaseEventRow(row: any, orgLookup?: Map<string, OrganizerProfile>): Event {
+  const rawTiers = Array.isArray(row.ticket_tiers) ? row.ticket_tiers : [];
+  const tickets: TicketTier[] = rawTiers
+    .map(mapSupabaseTierRow)
+    .sort((a: TicketTier, b: TicketTier) => a.priceMinor - b.priceMinor);
+
+  const computedMinPrice =
+    tickets.length > 0
+      ? Math.min(...tickets.map((t) => t.priceMinor))
+      : Number(row.min_price_minor || 0);
+
+  const orgId = String(row.organizer_id);
+  const matchedOrg = orgLookup?.get(orgId);
+  const safeMeta = row.payout_settings && typeof row.payout_settings === 'object' ? row.payout_settings : null;
+
+  return {
+    id: String(row.id),
+    slug: String(row.slug || row.id),
+    title: String(row.title || 'Untitled Event'),
+    category: normalizeEventCategory(row.category),
+    format: normalizeEventFormat(row.format),
+    description: String(row.description || ''),
+    shortSummary: String(row.short_summary || ''),
+    coverImage: sanitizeEventMediaUrl(row.cover_image) || '',
+    bannerImage: row.banner_image ? sanitizeEventMediaUrl(row.banner_image) || undefined : undefined,
+    gallery: Array.isArray(row.gallery)
+      ? row.gallery.map((g: unknown) => sanitizeEventMediaUrl(typeof g === 'string' ? g : '')).filter(Boolean)
+      : undefined,
+    startDate: String(row.start_date || new Date().toISOString()),
+    endDate: String(row.end_date || new Date().toISOString()),
+    timezone: String(row.timezone || 'Africa/Johannesburg'),
+    venue: {
+      name: String(row.venue_name || 'TBA'),
+      address: String(row.venue_address || ''),
+      city: String(row.venue_city || ''),
+      country: String(row.venue_country || 'South Africa'),
+      postalCode: row.venue_postal_code ? String(row.venue_postal_code) : undefined,
+      coordinates:
+        row.latitude != null && row.longitude != null
+          ? { lat: Number(row.latitude), lng: Number(row.longitude) }
+          : undefined,
+    },
+    virtualUrl: row.virtual_url ? sanitizeEventMediaUrl(row.virtual_url) || undefined : undefined,
+    organizer: {
+      id: orgId,
+      name: matchedOrg?.name || (typeof safeMeta?.organizerName === 'string' ? safeMeta.organizerName : '') || 'Nexora Verified Organizer',
+      verified: matchedOrg ? matchedOrg.verified : true,
+      rating: 4.9,
+      avatar: matchedOrg?.logoUrl,
+      bio: matchedOrg?.bio,
+    },
+    tickets,
+    status: (row.status || 'published') as Event['status'],
+    featured: Boolean(row.featured),
+    ageRestriction: row.age_restriction ? String(row.age_restriction) : undefined,
+    refundPolicy: String(row.refund_policy || 'Refunds permitted up to 7 days prior to event commencement.'),
+    tags: Array.isArray(row.tags) ? row.tags.map(String) : [],
+    agenda: Array.isArray(row.agenda) ? row.agenda : undefined,
+    performers: Array.isArray(row.performers) ? row.performers : undefined,
+    currency: String(row.currency || 'ZAR'),
+    minPriceMinor: computedMinPrice,
+    capacityCap: row.capacity_cap != null ? Number(row.capacity_cap) : undefined,
+    visibility: (row.visibility || 'public') as Event['visibility'],
+    sponsors: Array.isArray(row.sponsors) ? row.sponsors : undefined,
+    faqs: Array.isArray(row.faqs) ? row.faqs : undefined,
+    customQuestions: Array.isArray(row.custom_questions) ? row.custom_questions : undefined,
+    themePreset: row.theme_preset ? String(row.theme_preset) : undefined,
+  };
+}
+
 /**
- * Fetches published events from public.events
+ * Fetches organizer profiles accessible to the signed-in session (verified public orgs + own orgs).
  */
-export async function fetchEventsFromSupabase() {
+export async function fetchOrganizerProfilesFromSupabase(): Promise<OrganizerProfile[] | null> {
+  if (!isSupabaseConfigured()) return null;
+  try {
+    const session = await supabaseGetSession();
+    if (!session) return null;
+
+    const { data, error } = await supabase
+      .from('organizer_profiles')
+      .select('*')
+      .order('created_at', { ascending: false });
+
+    if (error || !Array.isArray(data)) {
+      return null;
+    }
+    return data.map(mapSupabaseOrganizerRow);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fetches events and ticket tiers directly from public.events for all marketplace visitors.
+ */
+export async function fetchEventsFromSupabase(orgLookup?: Map<string, OrganizerProfile>): Promise<Event[] | null> {
   if (!isSupabaseConfigured()) return null;
   try {
     const { data, error } = await supabase
@@ -359,7 +544,7 @@ export async function fetchEventsFromSupabase() {
       console.warn('Supabase fetchEvents error:', error);
       return null;
     }
-    return data;
+    return Array.isArray(data) ? data.map((row) => mapSupabaseEventRow(row, orgLookup)) : [];
   } catch (err) {
     console.warn('Network error fetching events:', err);
     return null;
@@ -1096,6 +1281,583 @@ export async function transferTicketInSupabase(ticket: Ticket): Promise<boolean>
     return !error;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Ensures the signed-in Supabase user has a persisted `public.profiles` and `public.organizer_profiles` row,
+ * returning the live Supabase UUID organizer profile.
+ */
+export async function ensureOrganizerProfileInSupabase(params?: {
+  organizerId?: string;
+  name?: string;
+  legalEntityName?: string;
+  email?: string;
+  phone?: string;
+  country?: string;
+  city?: string;
+  address?: string;
+  bio?: string;
+  website?: string;
+  logoUrl?: string;
+  bannerUrl?: string;
+  taxNumber?: string;
+  socialLinks?: OrganizerProfile['socialLinks'];
+}): Promise<{ synced: boolean; organizer?: OrganizerProfile; error?: string }> {
+  if (!isSupabaseConfigured()) {
+    return { synced: false, error: 'Supabase is not configured.' };
+  }
+  try {
+    const session = await supabaseGetSession();
+    if (!session) {
+      return { synced: false, error: 'Please sign in with an active Supabase account first.' };
+    }
+
+    const userId = session.user.id;
+    const userEmail = (params?.email || session.user.email || '').trim();
+    const userName = (
+      params?.name ||
+      session.user.user_metadata?.full_name ||
+      userEmail.split('@')[0] ||
+      'Organizer'
+    ).trim();
+
+    // Ensure FK parent row in public.profiles exists for this user
+    const { data: existingProfile } = await supabase
+      .from('profiles')
+      .select('id')
+      .eq('id', userId)
+      .maybeSingle();
+
+    if (!existingProfile?.id) {
+      const { error: profileErr } = await supabase.from('profiles').insert([
+        {
+          id: userId,
+          role: 'organizer',
+          name: userName,
+          email: userEmail || `org-${userId.slice(0, 8)}@nexora.africa`,
+          country: params?.country || 'ZA',
+          city: params?.city || 'Cape Town',
+        },
+      ]);
+      if (profileErr) {
+        return { synced: false, error: profileErr.message };
+      }
+    }
+
+    // Look up existing organizer_profiles row by UUID or owner_id
+    let existingOrg: any = null;
+    if (isValidUuid(params?.organizerId)) {
+      const { data } = await supabase
+        .from('organizer_profiles')
+        .select('*')
+        .eq('id', params!.organizerId!.trim())
+        .maybeSingle();
+      existingOrg = data;
+    }
+    if (!existingOrg) {
+      const { data } = await supabase
+        .from('organizer_profiles')
+        .select('*')
+        .eq('owner_id', userId)
+        .order('created_at', { ascending: true })
+        .limit(1)
+        .maybeSingle();
+      existingOrg = data;
+    }
+
+    if (existingOrg) {
+      return { synced: true, organizer: mapSupabaseOrganizerRow(existingOrg) };
+    }
+
+    const cleanOrgName = (params?.name || `${userName} Events`).trim() || 'Nexora Event Organizer';
+    const { data: created, error: createErr } = await supabase
+      .from('organizer_profiles')
+      .insert([
+        {
+          owner_id: userId,
+          name: cleanOrgName,
+          legal_entity_name: (params?.legalEntityName || cleanOrgName).trim(),
+          email: userEmail || `org-${userId.slice(0, 8)}@nexora.africa`,
+          phone: (params?.phone || '+27 00 000 0000').trim(),
+          country: (params?.country || 'ZA').trim(),
+          city: (params?.city || 'Cape Town').trim(),
+          address: params?.address?.trim() || null,
+          bio: params?.bio?.trim() || null,
+          website: params?.website?.trim() || null,
+          logo_url: sanitizeEventMediaUrl(params?.logoUrl) || null,
+          banner_url: sanitizeEventMediaUrl(params?.bannerUrl) || null,
+          tax_number: params?.taxNumber?.trim() || null,
+          social_links: params?.socialLinks || {},
+        },
+      ])
+      .select('*')
+      .single();
+
+    if (createErr || !created) {
+      return { synced: false, error: createErr?.message || 'Unable to create organizer profile in Supabase.' };
+    }
+
+    return { synced: true, organizer: mapSupabaseOrganizerRow(created) };
+  } catch (err: any) {
+    return { synced: false, error: err?.message || 'Failed to sync organizer profile with Supabase.' };
+  }
+}
+
+/**
+ * Updates editable organizer profile columns (and optionally confirms bank details via RPC) in Supabase.
+ */
+export async function updateOrganizerProfileInSupabase(
+  organizerId: string,
+  updates: Partial<OrganizerProfile>,
+  fallbackUser?: { name?: string; email?: string }
+): Promise<{ synced: boolean; organizer?: OrganizerProfile; error?: string }> {
+  if (!isSupabaseConfigured()) {
+    return { synced: false };
+  }
+  try {
+    const session = await supabaseGetSession();
+    if (!session) return { synced: false };
+
+    const ensured = await ensureOrganizerProfileInSupabase({
+      organizerId,
+      name: updates.name || fallbackUser?.name,
+      legalEntityName: updates.legalEntityName,
+      email: updates.email || fallbackUser?.email,
+      phone: updates.phone,
+      country: updates.country,
+      city: updates.city,
+      address: updates.address,
+      bio: updates.bio,
+      website: updates.website,
+      logoUrl: updates.logoUrl,
+      bannerUrl: updates.bannerUrl,
+      taxNumber: updates.taxNumber,
+      socialLinks: updates.socialLinks,
+    });
+
+    if (!ensured.synced || !ensured.organizer) {
+      return { synced: false, error: ensured.error };
+    }
+
+    const dbOrgId = ensured.organizer.id;
+    const patch: Record<string, any> = {};
+    if (updates.name !== undefined) patch.name = updates.name.trim();
+    if (updates.legalEntityName !== undefined) patch.legal_entity_name = updates.legalEntityName.trim() || ensured.organizer.name;
+    if (updates.email !== undefined && updates.email.trim()) patch.email = updates.email.trim();
+    if (updates.phone !== undefined && updates.phone.trim()) patch.phone = updates.phone.trim();
+    if (updates.country !== undefined && updates.country.trim()) patch.country = updates.country.trim();
+    if (updates.city !== undefined && updates.city.trim()) patch.city = updates.city.trim();
+    if (updates.address !== undefined) patch.address = updates.address.trim() || null;
+    if (updates.bio !== undefined) patch.bio = updates.bio.trim() || null;
+    if (updates.website !== undefined) patch.website = updates.website.trim() || null;
+    if (updates.logoUrl !== undefined) patch.logo_url = sanitizeEventMediaUrl(updates.logoUrl) || null;
+    if (updates.bannerUrl !== undefined) patch.banner_url = sanitizeEventMediaUrl(updates.bannerUrl) || null;
+    if (updates.taxNumber !== undefined) patch.tax_number = updates.taxNumber.trim() || null;
+    if (updates.socialLinks !== undefined) patch.social_links = updates.socialLinks;
+
+    let latestOrg = ensured.organizer;
+
+    if (Object.keys(patch).length > 0) {
+      const { data: updatedRow, error: updateErr } = await supabase
+        .from('organizer_profiles')
+        .update(patch)
+        .eq('id', dbOrgId)
+        .select('*')
+        .single();
+
+      if (updateErr) {
+        return { synced: false, error: updateErr.message };
+      }
+      if (updatedRow) {
+        latestOrg = mapSupabaseOrganizerRow(updatedRow);
+      }
+    }
+
+    if (
+      updates.bankDetails?.confirmed &&
+      updates.bankDetails.bankName?.trim() &&
+      updates.bankDetails.accountHolder?.trim() &&
+      updates.bankDetails.accountNumber?.trim()
+    ) {
+      const bankRes = await upsertOrganizerBankDetailsInSupabase({
+        organizerId: dbOrgId,
+        bankName: updates.bankDetails.bankName,
+        accountHolder: updates.bankDetails.accountHolder,
+        accountNumber: updates.bankDetails.accountNumber,
+        confirmAccountNumber: updates.bankDetails.accountNumber,
+        branchCode: updates.bankDetails.branchCode,
+        accountType: updates.bankDetails.accountType,
+        confirmed: true,
+      });
+      if (bankRes.error) {
+        return { synced: false, error: bankRes.error };
+      }
+      const { data: refreshed } = await supabase
+        .from('organizer_profiles')
+        .select('*')
+        .eq('id', dbOrgId)
+        .single();
+      if (refreshed) {
+        latestOrg = mapSupabaseOrganizerRow(refreshed);
+      }
+    }
+
+    return { synced: true, organizer: latestOrg };
+  } catch (err: any) {
+    return { synced: false, error: err?.message || 'Unable to update organizer profile in Supabase.' };
+  }
+}
+
+/**
+ * Publishes or saves an event and its ticket tiers directly to Supabase `public.events` and `public.ticket_tiers`.
+ * Inserts initially as draft, creates tiers, and then transitions to `published` so the DB bank-account gate validates paid tiers cleanly.
+ */
+export async function publishEventInSupabase(
+  eventInput: Omit<Event, 'id' | 'minPriceMinor'>,
+  options?: {
+    organizerProfile?: Partial<OrganizerProfile>;
+    bankDetails?: {
+      bankName: string;
+      accountHolder: string;
+      accountNumber: string;
+      confirmAccountNumber: string;
+      branchCode?: string;
+      accountType?: string;
+      confirmed: boolean;
+    };
+  }
+): Promise<{ synced: boolean; event?: Event; organizer?: OrganizerProfile; error?: string }> {
+  if (!isSupabaseConfigured()) {
+    return { synced: false, error: 'Supabase is not configured.' };
+  }
+  try {
+    const session = await supabaseGetSession();
+    if (!session) {
+      return { synced: false, error: 'Please sign in with an active Supabase organizer account before publishing.' };
+    }
+
+    const ensuredOrg = await ensureOrganizerProfileInSupabase({
+      organizerId: eventInput.organizer.id,
+      name: options?.organizerProfile?.name || eventInput.organizer.name,
+      legalEntityName: options?.organizerProfile?.legalEntityName,
+      email: options?.organizerProfile?.email || session.user.email,
+      phone: options?.organizerProfile?.phone,
+      country: options?.organizerProfile?.country || eventInput.venue.country,
+      city: options?.organizerProfile?.city || eventInput.venue.city,
+    });
+
+    if (!ensuredOrg.synced || !ensuredOrg.organizer) {
+      return { synced: false, error: ensuredOrg.error || 'Could not resolve your organizer profile in Supabase.' };
+    }
+
+    let organizer = ensuredOrg.organizer;
+
+    if (options?.bankDetails?.confirmed) {
+      const bankRes = await upsertOrganizerBankDetailsInSupabase({
+        organizerId: organizer.id,
+        bankName: options.bankDetails.bankName,
+        accountHolder: options.bankDetails.accountHolder,
+        accountNumber: options.bankDetails.accountNumber,
+        confirmAccountNumber: options.bankDetails.confirmAccountNumber,
+        branchCode: options.bankDetails.branchCode,
+        accountType: options.bankDetails.accountType,
+        confirmed: true,
+      });
+      if (bankRes.error) {
+        return { synced: false, error: bankRes.error };
+      }
+      organizer = {
+        ...organizer,
+        bankDetails: {
+          bankName: options.bankDetails.bankName.trim(),
+          accountHolder: options.bankDetails.accountHolder.trim(),
+          accountNumber: options.bankDetails.accountNumber.trim(),
+          branchCode: options.bankDetails.branchCode?.trim(),
+          accountType: options.bankDetails.accountType || 'Business Cheque',
+          confirmed: true,
+          confirmedAt: new Date().toISOString(),
+        },
+      };
+    }
+
+    const rawSlug = (eventInput.slug || eventInput.title || `event-${Date.now()}`)
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    const uniqueSlug = `${rawSlug || 'nexora-event'}-${Date.now().toString(36).slice(-4)}`;
+
+    const minPriceMinor =
+      eventInput.tickets.length > 0
+        ? Math.min(...eventInput.tickets.map((t) => Math.max(0, Number(t.priceMinor || 0))))
+        : 0;
+
+    const safeStart = eventInput.startDate ? new Date(eventInput.startDate).toISOString() : new Date().toISOString();
+    const safeEnd =
+      eventInput.endDate && new Date(eventInput.endDate) > new Date(safeStart)
+        ? new Date(eventInput.endDate).toISOString()
+        : new Date(new Date(safeStart).getTime() + 4 * 60 * 60 * 1000).toISOString();
+
+    const safeCategory = normalizeEventCategory(eventInput.category);
+    const safeFormat = normalizeEventFormat(eventInput.format);
+    const safeVisibility = ['public', 'unlisted', 'private', 'invitation'].includes(eventInput.visibility || '')
+      ? eventInput.visibility
+      : 'public';
+
+    const eventInsertPayload = {
+      organizer_id: organizer.id,
+      slug: uniqueSlug,
+      title: (eventInput.title || 'Untitled Event').trim(),
+      category: safeCategory,
+      format: safeFormat,
+      description: (eventInput.description || eventInput.shortSummary || eventInput.title || 'Nexora Live Event').trim(),
+      short_summary: (eventInput.shortSummary || eventInput.title || 'Live event on Nexora').trim(),
+      cover_image: sanitizeEventMediaUrl(eventInput.coverImage) || '/assets/event-cover.jpg',
+      banner_image: sanitizeEventMediaUrl(eventInput.bannerImage) || null,
+      gallery: Array.isArray(eventInput.gallery)
+        ? eventInput.gallery.map((g) => sanitizeEventMediaUrl(g)).filter(Boolean)
+        : [],
+      start_date: safeStart,
+      end_date: safeEnd,
+      timezone: (eventInput.timezone || 'Africa/Johannesburg').trim(),
+      venue_name: (eventInput.venue?.name || (safeFormat === 'online' ? 'Virtual Venue' : 'Venue TBA')).trim(),
+      venue_address: (eventInput.venue?.address || (safeFormat === 'online' ? 'Online Stream' : 'Address Confirmed')).trim(),
+      venue_city: (eventInput.venue?.city || 'Cape Town').trim(),
+      venue_country: (eventInput.venue?.country || 'South Africa').trim(),
+      venue_postal_code: eventInput.venue?.postalCode?.trim() || null,
+      latitude: eventInput.venue?.coordinates?.lat ?? null,
+      longitude: eventInput.venue?.coordinates?.lng ?? null,
+      virtual_url: safeFormat !== 'in_person' ? sanitizeEventMediaUrl(eventInput.virtualUrl) || null : null,
+      status: 'draft',
+      featured: Boolean(eventInput.featured),
+      age_restriction: eventInput.ageRestriction?.trim() || null,
+      refund_policy: (eventInput.refundPolicy || 'Refunds permitted up to 7 days prior to event commencement.').trim(),
+      tags: Array.isArray(eventInput.tags) ? eventInput.tags.filter(Boolean) : [],
+      currency: (eventInput.currency || 'ZAR').trim(),
+      min_price_minor: minPriceMinor,
+      capacity_cap: eventInput.capacityCap != null ? Number(eventInput.capacityCap) : null,
+      visibility: safeVisibility,
+      agenda: Array.isArray(eventInput.agenda) ? eventInput.agenda : [],
+      performers: Array.isArray(eventInput.performers) ? eventInput.performers : [],
+      sponsors: Array.isArray(eventInput.sponsors) ? eventInput.sponsors : [],
+      faqs: Array.isArray(eventInput.faqs) ? eventInput.faqs : [],
+      custom_questions: Array.isArray(eventInput.customQuestions) ? eventInput.customQuestions : [],
+      payout_settings: { organizerName: organizer.name },
+      theme_preset: eventInput.themePreset || 'onyx',
+    };
+
+    const { data: insertedEvent, error: eventErr } = await supabase
+      .from('events')
+      .insert([eventInsertPayload])
+      .select('id')
+      .single();
+
+    if (eventErr || !insertedEvent?.id) {
+      return { synced: false, error: eventErr?.message || 'Failed to save event record in Supabase.' };
+    }
+
+    const tiersToInsert = (eventInput.tickets.length > 0
+      ? eventInput.tickets
+      : [
+          {
+            id: 'tier-default',
+            eventId: insertedEvent.id,
+            name: 'General Admission',
+            description: 'Standard event entry pass',
+            priceMinor: 0,
+            currency: eventInput.currency || 'ZAR',
+            capacity: eventInput.capacityCap || 100,
+            remaining: eventInput.capacityCap || 100,
+            minPerOrder: 1,
+            maxPerOrder: 10,
+            salesStart: new Date().toISOString(),
+            salesEnd: safeEnd,
+            status: 'active' as const,
+          },
+        ]
+    ).map((t) => ({
+      event_id: insertedEvent.id,
+      name: (t.name || 'General Admission').trim(),
+      description: (t.description || '').trim() || null,
+      price_minor: Math.max(0, Math.round(Number(t.priceMinor || 0))),
+      currency: (t.currency || eventInput.currency || 'ZAR').trim(),
+      capacity: Math.max(1, Math.round(Number(t.capacity || 100))),
+      sold_count: 0,
+      reserved_count: 0,
+      min_per_order: Math.max(1, Math.round(Number(t.minPerOrder || 1))),
+      max_per_order: Math.max(1, Math.round(Number(t.maxPerOrder || 10))),
+      sales_start: t.salesStart ? new Date(t.salesStart).toISOString() : new Date().toISOString(),
+      sales_end: t.salesEnd ? new Date(t.salesEnd).toISOString() : safeEnd,
+      status: t.status || 'active',
+    }));
+
+    const { error: tiersErr } = await supabase.from('ticket_tiers').insert(tiersToInsert);
+    if (tiersErr) {
+      await supabase.from('events').delete().eq('id', insertedEvent.id);
+      return { synced: false, error: tiersErr.message };
+    }
+
+    const targetStatus = eventInput.status === 'published' ? 'published' : 'draft';
+    if (targetStatus === 'published') {
+      const { error: pubErr } = await supabase
+        .from('events')
+        .update({ status: 'published' })
+        .eq('id', insertedEvent.id);
+
+      if (pubErr) {
+        await supabase.from('events').delete().eq('id', insertedEvent.id);
+        return { synced: false, error: pubErr.message };
+      }
+    }
+
+    const { data: fullRow, error: fetchErr } = await supabase
+      .from('events')
+      .select('*, ticket_tiers(*)')
+      .eq('id', insertedEvent.id)
+      .single();
+
+    if (fetchErr || !fullRow) {
+      return { synced: false, error: fetchErr?.message || 'Event saved, but failed to reload created record.' };
+    }
+
+    const orgLookup = new Map<string, OrganizerProfile>([[organizer.id, organizer]]);
+    return {
+      synced: true,
+      event: mapSupabaseEventRow(fullRow, orgLookup),
+      organizer,
+    };
+  } catch (err: any) {
+    return { synced: false, error: err?.message || 'Unexpected error publishing event to Supabase.' };
+  }
+}
+
+/**
+ * Updates an existing Supabase event and synchronizes its ticket tiers.
+ */
+export async function updateEventInSupabase(
+  eventId: string,
+  updates: Partial<Event>
+): Promise<{ synced: boolean; event?: Event; error?: string }> {
+  if (!isSupabaseConfigured() || !isValidUuid(eventId)) {
+    return { synced: false };
+  }
+  try {
+    const session = await supabaseGetSession();
+    if (!session) return { synced: false };
+
+    const patch: Record<string, any> = {};
+    if (updates.title !== undefined) patch.title = updates.title.trim();
+    if (updates.shortSummary !== undefined) patch.short_summary = updates.shortSummary.trim();
+    if (updates.description !== undefined) patch.description = updates.description.trim();
+    if (updates.category !== undefined) patch.category = normalizeEventCategory(updates.category);
+    if (updates.format !== undefined) patch.format = normalizeEventFormat(updates.format);
+    if (updates.status !== undefined) patch.status = updates.status;
+    if (updates.coverImage !== undefined) patch.cover_image = sanitizeEventMediaUrl(updates.coverImage);
+    if (updates.bannerImage !== undefined) patch.banner_image = sanitizeEventMediaUrl(updates.bannerImage) || null;
+    if (updates.venue !== undefined) {
+      patch.venue_name = updates.venue.name;
+      patch.venue_address = updates.venue.address;
+      patch.venue_city = updates.venue.city;
+      patch.venue_country = updates.venue.country;
+      if (updates.venue.postalCode !== undefined) patch.venue_postal_code = updates.venue.postalCode || null;
+      if (updates.venue.coordinates) {
+        patch.latitude = updates.venue.coordinates.lat;
+        patch.longitude = updates.venue.coordinates.lng;
+      }
+    }
+    if (updates.virtualUrl !== undefined) patch.virtual_url = sanitizeEventMediaUrl(updates.virtualUrl) || null;
+    if (updates.startDate !== undefined) patch.start_date = new Date(updates.startDate).toISOString();
+    if (updates.endDate !== undefined) patch.end_date = new Date(updates.endDate).toISOString();
+    if (updates.timezone !== undefined) patch.timezone = updates.timezone;
+    if (updates.refundPolicy !== undefined) patch.refund_policy = updates.refundPolicy;
+    if (updates.ageRestriction !== undefined) patch.age_restriction = updates.ageRestriction || null;
+    if (updates.capacityCap !== undefined) patch.capacity_cap = updates.capacityCap ?? null;
+    if (updates.featured !== undefined) patch.featured = updates.featured;
+    if (updates.visibility !== undefined) patch.visibility = updates.visibility;
+    if (updates.minPriceMinor !== undefined) patch.min_price_minor = updates.minPriceMinor;
+
+    if (Array.isArray(updates.tickets)) {
+      patch.min_price_minor =
+        updates.tickets.length > 0
+          ? Math.min(...updates.tickets.map((t) => Math.max(0, Number(t.priceMinor || 0))))
+          : 0;
+
+      const { data: existingTiers } = await supabase
+        .from('ticket_tiers')
+        .select('id, sold_count')
+        .eq('event_id', eventId);
+
+      const keepUuidSet = new Set(updates.tickets.filter((t) => isValidUuid(t.id)).map((t) => t.id));
+      for (const existing of existingTiers || []) {
+        if (!keepUuidSet.has(existing.id) && Number(existing.sold_count || 0) === 0) {
+          await supabase.from('ticket_tiers').delete().eq('id', existing.id);
+        }
+      }
+
+      for (const tier of updates.tickets) {
+        const tierPayload = {
+          name: (tier.name || 'General Admission').trim(),
+          description: (tier.description || '').trim() || null,
+          price_minor: Math.max(0, Math.round(Number(tier.priceMinor || 0))),
+          currency: tier.currency || updates.currency || 'ZAR',
+          capacity: Math.max(1, Math.round(Number(tier.capacity || 100))),
+          min_per_order: Math.max(1, Math.round(Number(tier.minPerOrder || 1))),
+          max_per_order: Math.max(1, Math.round(Number(tier.maxPerOrder || 10))),
+          sales_start: tier.salesStart ? new Date(tier.salesStart).toISOString() : new Date().toISOString(),
+          sales_end: tier.salesEnd ? new Date(tier.salesEnd).toISOString() : new Date().toISOString(),
+          status: tier.status || 'active',
+        };
+        if (isValidUuid(tier.id)) {
+          await supabase.from('ticket_tiers').update(tierPayload).eq('id', tier.id);
+        } else {
+          await supabase.from('ticket_tiers').insert([{ ...tierPayload, event_id: eventId }]);
+        }
+      }
+    }
+
+    if (Object.keys(patch).length > 0) {
+      const { error: updateErr } = await supabase
+        .from('events')
+        .update(patch)
+        .eq('id', eventId);
+      if (updateErr) {
+        return { synced: false, error: updateErr.message };
+      }
+    }
+
+    const { data: fullRow, error: reloadErr } = await supabase
+      .from('events')
+      .select('*, ticket_tiers(*)')
+      .eq('id', eventId)
+      .single();
+
+    if (reloadErr || !fullRow) {
+      return { synced: false, error: reloadErr?.message };
+    }
+    return { synced: true, event: mapSupabaseEventRow(fullRow) };
+  } catch (err: any) {
+    return { synced: false, error: err?.message || 'Unable to update event in Supabase.' };
+  }
+}
+
+/**
+ * Deletes a draft or unsold event from Supabase `public.events`.
+ */
+export async function deleteEventInSupabase(eventId: string): Promise<{ synced: boolean; error?: string }> {
+  if (!isSupabaseConfigured() || !isValidUuid(eventId)) {
+    return { synced: false };
+  }
+  try {
+    const session = await supabaseGetSession();
+    if (!session) return { synced: false };
+
+    const { error } = await supabase.from('events').delete().eq('id', eventId);
+    if (error) {
+      return { synced: false, error: error.message };
+    }
+    return { synced: true };
+  } catch (err: any) {
+    return { synced: false, error: err?.message || 'Unable to delete event in Supabase.' };
   }
 }
 

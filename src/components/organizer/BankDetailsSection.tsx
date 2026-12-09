@@ -150,8 +150,11 @@ export const BankDetailsSection: React.FC<BankDetailsSectionProps> = ({
 
     setIsSaving(true);
     try {
+      const ensuredOrg = await store.ensureOrganizerProfileAsync();
+      const targetOrganizerId = ensuredOrg?.id || organizer.id;
+
       const supabaseResult = await upsertOrganizerBankDetailsInSupabase({
-        organizerId: organizer.id,
+        organizerId: targetOrganizerId,
         bankName: cleanBank,
         accountHolder: cleanHolder,
         accountNumber: cleanAcc,
@@ -168,7 +171,7 @@ export const BankDetailsSection: React.FC<BankDetailsSectionProps> = ({
       }
 
       const confirmedAt = new Date().toISOString();
-      const updated = store.updateOrganizerProfile(organizer.id, {
+      const updated = store.updateOrganizerProfile(targetOrganizerId, {
         bankDetails: {
           bankName: cleanBank,
           accountHolder: cleanHolder,

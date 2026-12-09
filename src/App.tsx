@@ -285,9 +285,13 @@ export default function App() {
     }
   }, [events]);
 
-  // Role Route Guards & Live Supabase Auth State Synchronization:
+  // Role Route Guards & Live Supabase Catalog + Auth State Synchronization:
   useEffect(() => {
     if (!isSupabaseConfigured()) return;
+
+    void store.hydrateCatalogFromSupabase().then((loaded) => {
+      if (loaded) setEvents(store.getEvents());
+    });
 
     void store.hydrateOrdersAndTicketsFromSupabase(currentUser?.email).then((loaded) => {
       if (loaded) setTickets(store.getTickets());
@@ -298,6 +302,9 @@ export default function App() {
         store.logout();
         clearAdminSessionToken();
         setCurrentUser(null);
+        void store.hydrateCatalogFromSupabase().then((loaded) => {
+          if (loaded) setEvents(store.getEvents());
+        });
       } else if (session?.user) {
         const rawRole = session.user.user_metadata?.role;
         const safeRole: AuthUser['role'] =
@@ -314,9 +321,20 @@ export default function App() {
         };
         store.setCurrentUser(syncedUser);
         setCurrentUser(syncedUser);
-        void store.hydrateOrdersAndTicketsFromSupabase(syncedUser.email).then((loaded) => {
-          if (loaded) setTickets(store.getTickets());
-        });
+        void (async () => {
+          if (safeRole !== 'attendee') {
+            const ensured = await store.ensureOrganizerProfileAsync(syncedUser);
+            if (ensured) {
+              setCurrentUser(store.getCurrentUser());
+            }
+          }
+          const [catalogLoaded, ordersLoaded] = await Promise.all([
+            store.hydrateCatalogFromSupabase(),
+            store.hydrateOrdersAndTicketsFromSupabase(syncedUser.email),
+          ]);
+          if (catalogLoaded) setEvents(store.getEvents());
+          if (ordersLoaded) setTickets(store.getTickets());
+        })();
       }
     });
 

@@ -194,6 +194,29 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
     return store.getOrganizers()[0]?.id || '';
   });
 
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      if (effectiveUser && effectiveUser.role !== 'attendee') {
+        const ensured = await store.ensureOrganizerProfileAsync(effectiveUser);
+        if (active && ensured?.id) {
+          setSelectedOrgId(ensured.id);
+        }
+      }
+      const hydrated = await store.hydrateCatalogFromSupabase();
+      if (active && hydrated) {
+        setOrganizers([...store.getOrganizers()]);
+        const latestOrgId = store.getCurrentUser()?.organizationId;
+        if (latestOrgId) {
+          setSelectedOrgId(latestOrgId);
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [effectiveUser?.id, effectiveUser?.email, effectiveUser?.role]);
+
   const currentOrg = organizers.find(o => o.id === selectedOrgId) || organizers[0];
   const currentOrgId = currentOrg?.id || '';
   const allEvents = currentOrg
@@ -357,9 +380,9 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
     }
   };
 
-  const handleConfirmDeleteEvent = (evt: Event) => {
-    const success = store.deleteEvent(evt.id);
-    if (success) {
+  const handleConfirmDeleteEvent = async (evt: Event) => {
+    const res = await store.deleteEventAsync(evt.id);
+    if (res.success) {
       setOrganizers([...store.getOrganizers()]);
       playAudioFeedback('success');
       showNotification(`Event "${evt.title}" was permanently deleted.`);
@@ -367,6 +390,10 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
       if (eventForPerformance?.id === evt.id) {
         setEventForPerformance(null);
       }
+    } else {
+      playAudioFeedback('error');
+      showNotification(res.error || 'Unable to delete event.');
+      setEventToDelete(null);
     }
   };
 
@@ -717,8 +744,10 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
     showNotification(`Exported ${filename}`);
   };
 
-  const handlePublishFromWizard = () => {
-    const created = store.createEvent({
+  const handlePublishFromWizard = async () => {
+    const ensured = effectiveUser ? await store.ensureOrganizerProfileAsync(effectiveUser) : null;
+    const orgForEvent = ensured || currentOrg;
+    const res = await store.createEventAsync({
       slug: newTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + Date.now().toString().slice(-4),
       title: newTitle,
       category: newCategory,
@@ -737,9 +766,9 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
         country: newCountry,
       },
       organizer: {
-        id: currentOrg.id,
-        name: currentOrg.name,
-        verified: currentOrg.verified,
+        id: orgForEvent.id,
+        name: orgForEvent.name,
+        verified: orgForEvent.verified,
         rating: 5.0,
       },
       tickets: newTiers.map((t, idx) => ({
@@ -764,12 +793,19 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
       currency: 'ZAR',
     });
 
-    onEventCreated(created);
+    if (!res.success || !res.event) {
+      playAudioFeedback('error');
+      showNotification(res.error || 'Failed to publish event to Supabase.');
+      return;
+    }
+
+    onEventCreated(res.event);
     setShowCreateEventModal(false);
     setWizardStep(1);
     setOrganizers([...store.getOrganizers()]);
+    setSelectedOrgId(res.event.organizer.id);
     playAudioFeedback('success');
-    showNotification(`Event "${newTitle}" created and published!`);
+    showNotification(`Event "${res.event.title}" published live!`);
   };
 
   // Filtered Events
@@ -1900,11 +1936,14 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                             </button>
                           ) : (
                             <button
-                              onClick={() => {
-                                const updated = store.updateEvent(evt.id, { status: 'published' });
-                                if (updated) {
+                              onClick={async () => {
+                                const res = await store.updateEventAsync(evt.id, { status: 'published' });
+                                if (res.success) {
                                   setOrganizers([...store.getOrganizers()]);
                                   showNotification(`Event "${evt.title}" re-published!`);
+                                } else {
+                                  playAudioFeedback('error');
+                                  showNotification(res.error || 'Failed to publish event.');
                                 }
                               }}
                               className="px-2.5 py-1 text-emerald-300 hover:text-emerald-200 hover:bg-emerald-500/20 rounded-lg font-medium flex items-center gap-1 cursor-pointer transition-colors"
@@ -3278,6 +3317,9 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
             setStudioTemplate(undefined);
             setStudioDuplicateId(undefined);
             setOrganizers([...store.getOrganizers()]);
+            if (created.organizer?.id) {
+              setSelectedOrgId(created.organizer.id);
+            }
             onEventCreated(created);
             playAudioFeedback('success');
             showNotification(`Event "${created.title}" successfully published!`);

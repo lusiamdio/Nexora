@@ -691,6 +691,20 @@ CREATE POLICY credit_voucher_claims_select_own ON public.credit_voucher_claims
     OR public.is_admin()
   );
 
+REVOKE ALL ON TABLE
+  public.credit_token_wallets,
+  public.credit_token_ledger,
+  public.credit_token_vouchers,
+  public.credit_voucher_claims
+FROM PUBLIC, anon;
+
+GRANT SELECT ON
+  public.credit_token_wallets,
+  public.credit_token_ledger,
+  public.credit_token_vouchers,
+  public.credit_voucher_claims
+TO authenticated;
+
 REVOKE ALL ON FUNCTION public.mint_credit_tokens(TEXT, BIGINT, TEXT, TEXT, TEXT, UUID, UUID, UUID, TEXT, TEXT, TEXT) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.mint_credit_tokens(TEXT, BIGINT, TEXT, TEXT, TEXT, UUID, UUID, UUID, TEXT, TEXT, TEXT) TO authenticated, service_role;
 

@@ -202,6 +202,7 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
     Boolean(initialOrganizerProfile?.bankDetails?.confirmed)
   );
   const [publishError, setPublishError] = useState<string | null>(null);
+  const [isPublishing, setIsPublishing] = useState(false);
 
   // Stage 08: Marketing & SEO
   const [seoTitle, setSeoTitle] = useState('');
@@ -721,7 +722,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
   };
 
   // Final Publish Handler
-  const handlePublish = (status: 'published' | 'draft' = 'published') => {
+  const handlePublish = async (status: 'published' | 'draft' = 'published') => {
+    if (isPublishing) return;
     setPublishError(null);
     if (status === 'published' && isPaidEvent && !isPayoutBankValid) {
       setPublishError(
@@ -731,88 +733,125 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
       return;
     }
 
-    let resolvedOrganizerId = selectedOrganizerId;
-    if (currentUser && !store.getOrganizer(resolvedOrganizerId)) {
-      resolvedOrganizerId = store.ensureOrganizerForUser(currentUser).id;
-    }
+    setIsPublishing(true);
+    setSaveStatus('saving');
 
-    if (isPayoutBankValid && resolvedOrganizerId) {
-      store.updateOrganizerProfile(resolvedOrganizerId, {
-        bankDetails: {
-          bankName: payoutBank.trim(),
-          accountNumber: payoutAccountNumber.trim(),
-          accountHolder: payoutAccountHolder.trim(),
-          branchCode: payoutBranchCode.trim(),
-          accountType: payoutAccountType,
-          confirmed: true,
-          confirmedAt: new Date().toISOString(),
-        },
-      });
-    }
+    try {
+      let resolvedOrganizerId = selectedOrganizerId;
+      if (currentUser) {
+        const ensuredOrg = await store.ensureOrganizerProfileAsync(currentUser);
+        if (ensuredOrg?.id) {
+          resolvedOrganizerId = ensuredOrg.id;
+          setSelectedOrganizerId(ensuredOrg.id);
+        } else if (!store.getOrganizer(resolvedOrganizerId)) {
+          resolvedOrganizerId = store.ensureOrganizerForUser(currentUser).id;
+        }
+      }
 
-    const resolvedOrganizer = store.getOrganizer(resolvedOrganizerId) || existingOrganizers.find(o => o.id === resolvedOrganizerId);
-
-    const finalEvent = store.createEvent({
-      slug: slug || `event-${Date.now()}`,
-      title: title || 'Untitled Event',
-      shortSummary: shortSummary || title,
-      category,
-      format,
-      description,
-      coverImage: customBannerUrl || coverImage,
-      startDate: new Date(startDate || Date.now()).toISOString(),
-      endDate: new Date(endDate || Date.now() + 4 * 60 * 60 * 1000).toISOString(),
-      timezone,
-      venue: {
-        name: venueName,
-        address: venueAddress,
-        city: venueCity,
-        country: venueCountry,
-        coordinates: venueCoordinates,
-      },
-      virtualUrl: format !== 'in_person' ? virtualUrl : undefined,
-      organizer: {
-        id: resolvedOrganizerId,
-        name: resolvedOrganizer?.name || 'Nexora Verified Organizer',
-        verified: true,
-        rating: 4.9,
-      },
-      tickets: ticketTiers.map(t => ({
-        ...t,
-        eventId: 'pending',
-        currency,
-      })),
-      status,
-      featured: true,
-      ageRestriction,
-      refundPolicy,
-      tags: [category, venueCity, venueCountry, 'Africa'],
-      agenda,
-      performers: speakers,
-      currency,
-      capacityCap,
-      visibility,
-      sponsors,
-      faqs,
-      customQuestions,
-      themePreset,
-      seoMetadata: {
-        title: seoTitle,
-        description: seoDescription,
-        slug: slug,
-      },
-      payoutSettings: isPayoutBankValid
-        ? {
+      if (isPayoutBankValid && resolvedOrganizerId) {
+        store.updateOrganizerProfile(resolvedOrganizerId, {
+          bankDetails: {
             bankName: payoutBank.trim(),
             accountNumber: payoutAccountNumber.trim(),
-            currency,
             accountHolder: payoutAccountHolder.trim(),
-          }
-        : undefined,
-    });
+            branchCode: payoutBranchCode.trim(),
+            accountType: payoutAccountType,
+            confirmed: true,
+            confirmedAt: new Date().toISOString(),
+          },
+        });
+      }
 
-    onEventCreated(finalEvent);
-    onClose();
+      const resolvedOrganizer =
+        store.getOrganizer(resolvedOrganizerId) || existingOrganizers.find(o => o.id === resolvedOrganizerId);
+
+      const publishResult = await store.createEventAsync(
+        {
+          slug: slug || `event-${Date.now()}`,
+          title: title || 'Untitled Event',
+          shortSummary: shortSummary || title,
+          category,
+          format,
+          description,
+          coverImage: customBannerUrl || coverImage,
+          startDate: new Date(startDate || Date.now()).toISOString(),
+          endDate: new Date(endDate || Date.now() + 4 * 60 * 60 * 1000).toISOString(),
+          timezone,
+          venue: {
+            name: venueName,
+            address: venueAddress,
+            city: venueCity,
+            country: venueCountry,
+            coordinates: venueCoordinates,
+          },
+          virtualUrl: format !== 'in_person' ? virtualUrl : undefined,
+          organizer: {
+            id: resolvedOrganizerId,
+            name: resolvedOrganizer?.name || 'Nexora Verified Organizer',
+            verified: Boolean(resolvedOrganizer?.verified),
+            rating: 4.9,
+          },
+          tickets: ticketTiers.map(t => ({
+            ...t,
+            eventId: 'pending',
+            currency,
+          })),
+          status,
+          featured: true,
+          ageRestriction,
+          refundPolicy,
+          tags: [category, venueCity, venueCountry, 'Africa'],
+          agenda,
+          performers: speakers,
+          currency,
+          capacityCap,
+          visibility,
+          sponsors,
+          faqs,
+          customQuestions,
+          themePreset,
+          seoMetadata: {
+            title: seoTitle,
+            description: seoDescription,
+            slug: slug,
+          },
+          payoutSettings: isPayoutBankValid
+            ? {
+                bankName: payoutBank.trim(),
+                accountNumber: payoutAccountNumber.trim(),
+                currency,
+                accountHolder: payoutAccountHolder.trim(),
+              }
+            : undefined,
+        },
+        {
+          bankDetails: isPayoutBankValid
+            ? {
+                bankName: payoutBank.trim(),
+                accountHolder: payoutAccountHolder.trim(),
+                accountNumber: payoutAccountNumber.trim(),
+                confirmAccountNumber: payoutConfirmAccountNumber.trim(),
+                branchCode: payoutBranchCode.trim(),
+                accountType: payoutAccountType,
+                confirmed: true,
+              }
+            : undefined,
+        }
+      );
+
+      if (!publishResult.success || !publishResult.event) {
+        setSaveStatus('unsaved');
+        setPublishError(publishResult.error || 'Unable to publish event to live platform.');
+        return;
+      }
+
+      setSaveStatus('saved');
+      setLastSavedTime('Just now');
+      onEventCreated(publishResult.event);
+      onClose();
+    } finally {
+      setIsPublishing(false);
+    }
   };
 
   return (
@@ -890,18 +929,20 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
           </div>
 
           <button
-            onClick={() => handlePublish('draft')}
-            className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-white/20 hover:bg-white/10 transition-colors cursor-pointer text-white/80 hover:text-white hidden sm:block"
+            onClick={() => void handlePublish('draft')}
+            disabled={isPublishing}
+            className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-white/20 hover:bg-white/10 transition-colors cursor-pointer text-white/80 hover:text-white hidden sm:block disabled:opacity-50"
           >
             Save Draft
           </button>
 
           <button
-            onClick={() => handlePublish('published')}
-            className="px-4 py-1.5 bg-white text-black font-bold text-xs rounded-lg hover:bg-white/90 transition-all cursor-pointer shadow-md flex items-center gap-1.5"
+            onClick={() => void handlePublish('published')}
+            disabled={isPublishing}
+            className="px-4 py-1.5 bg-white text-black font-bold text-xs rounded-lg hover:bg-white/90 transition-all cursor-pointer shadow-md flex items-center gap-1.5 disabled:opacity-50"
           >
             <Send className="w-3.5 h-3.5" />
-            <span>Publish Live</span>
+            <span>{isPublishing ? 'Publishing...' : 'Publish Live'}</span>
           </button>
         </div>
       </header>
@@ -2622,6 +2663,13 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
                 </p>
               </div>
 
+              {publishError && (
+                <div className="p-4 rounded-xl bg-amber-500/15 ring-1 ring-amber-500/40 text-amber-200 text-xs flex items-start gap-2.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+                  <span>{publishError}</span>
+                </div>
+              )}
+
               {/* Readiness Score Banner */}
               <div className="p-6 rounded-2xl bg-[#111722] border border-white/15 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
                 <div>
@@ -2640,17 +2688,19 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
 
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => handlePublish('draft')}
-                    className="px-4 py-2 text-xs font-bold rounded-xl border border-white/20 hover:bg-white/10 text-white cursor-pointer"
+                    onClick={() => void handlePublish('draft')}
+                    disabled={isPublishing}
+                    className="px-4 py-2 text-xs font-bold rounded-xl border border-white/20 hover:bg-white/10 text-white cursor-pointer disabled:opacity-50"
                   >
                     Save as Draft
                   </button>
                   <button
-                    onClick={() => handlePublish('published')}
-                    className="px-5 py-2 bg-white text-black font-bold text-xs rounded-xl hover:bg-white/90 transition-all cursor-pointer shadow-lg flex items-center gap-1.5"
+                    onClick={() => void handlePublish('published')}
+                    disabled={isPublishing}
+                    className="px-5 py-2 bg-white text-black font-bold text-xs rounded-xl hover:bg-white/90 transition-all cursor-pointer shadow-lg flex items-center gap-1.5 disabled:opacity-50"
                   >
                     <Send className="w-3.5 h-3.5" />
-                    <span>Publish Event Live</span>
+                    <span>{isPublishing ? 'Publishing...' : 'Publish Event Live'}</span>
                   </button>
                 </div>
               </div>
@@ -2713,11 +2763,12 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
                   Back
                 </button>
                 <button
-                  onClick={() => handlePublish('published')}
-                  className="px-6 py-2.5 bg-white text-black font-bold text-xs rounded-xl hover:bg-white/90 transition-all cursor-pointer shadow-xl flex items-center gap-2"
+                  onClick={() => void handlePublish('published')}
+                  disabled={isPublishing}
+                  className="px-6 py-2.5 bg-white text-black font-bold text-xs rounded-xl hover:bg-white/90 transition-all cursor-pointer shadow-xl flex items-center gap-2 disabled:opacity-50"
                 >
                   <Send className="w-4 h-4" />
-                  <span>Deploy to Marketplace Now</span>
+                  <span>{isPublishing ? 'Publishing to Live Platform...' : 'Deploy to Marketplace Now'}</span>
                 </button>
               </div>
             </div>

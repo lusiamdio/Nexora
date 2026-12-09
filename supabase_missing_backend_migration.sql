@@ -741,7 +741,7 @@ BEGIN
 
   IF auth.role() IS DISTINCT FROM 'service_role'
      AND NOT public.is_admin()
-     AND public.current_user_role() NOT IN ('scanner', 'gate_supervisor')
+     AND COALESCE(public.current_user_role()::text, '') NOT IN ('scanner', 'gate_supervisor')
      AND NOT public.is_organizer_member(v_event.organizer_id)
      AND lower(COALESCE(auth.jwt() ->> 'email', '')) IS DISTINCT FROM v_clean_email THEN
     RAISE EXCEPTION 'Unauthorized wristband pairing attempt';
@@ -890,7 +890,7 @@ DECLARE
 BEGIN
   IF auth.role() IS DISTINCT FROM 'service_role'
      AND NOT public.is_admin()
-     AND public.current_user_role() NOT IN ('scanner', 'gate_supervisor', 'organizer') THEN
+     AND COALESCE(public.current_user_role()::text, '') NOT IN ('scanner', 'gate_supervisor', 'organizer') THEN
     RAISE EXCEPTION 'Unauthorized offline gate scan synchronization';
   END IF;
 
@@ -1123,6 +1123,117 @@ CREATE POLICY "Users manage own cookie consent records"
   USING (user_id = auth.uid() OR public.is_admin())
   WITH CHECK (user_id = auth.uid() OR public.is_admin());
 
+-- Fix public.events SELECT policy so anon visitors can browse published events without needing SELECT grant on organizer_profiles
+DROP POLICY IF EXISTS "Public events readable by everyone" ON public.events;
+CREATE POLICY "Public events readable by everyone"
+  ON public.events FOR SELECT
+  USING (status = 'published' OR public.is_admin() OR public.is_organizer_member(organizer_id));
+
+-- Harden record_ticket_scan against NULL role bypass
+CREATE OR REPLACE FUNCTION public.record_ticket_scan(
+  p_ticket_code TEXT,
+  p_staff_name TEXT,
+  p_gate TEXT,
+  p_scanner_user_id UUID DEFAULT NULL
+)
+RETURNS JSONB
+SECURITY DEFINER
+SET search_path = public, pg_temp
+LANGUAGE plpgsql AS $$
+DECLARE
+  v_ticket RECORD;
+  v_result TEXT;
+  v_msg TEXT;
+BEGIN
+  IF auth.role() IS DISTINCT FROM 'service_role'
+     AND NOT public.is_admin()
+     AND COALESCE(public.current_user_role()::text, '') NOT IN ('scanner', 'gate_supervisor', 'organizer') THEN
+    RAISE EXCEPTION 'Unauthorized gate scanner operation';
+  END IF;
+
+  SELECT * INTO v_ticket
+  FROM public.tickets
+  WHERE ticket_code = p_ticket_code
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    INSERT INTO public.check_ins (
+      ticket_id, ticket_code, event_id, staff_name, scanner_user_id, gate, result, message
+    ) VALUES (
+      NULL, p_ticket_code, NULL, p_staff_name, p_scanner_user_id, p_gate, 'invalid', 'Ticket code not found in registry.'
+    );
+    RETURN jsonb_build_object('success', false, 'result', 'invalid', 'message', 'Invalid Ticket Code.');
+  END IF;
+
+  IF auth.role() IS DISTINCT FROM 'service_role'
+     AND NOT public.is_admin()
+     AND COALESCE(public.current_user_role()::text, '') = 'organizer'
+     AND NOT EXISTS (
+       SELECT 1 FROM public.events e
+       WHERE e.id = v_ticket.event_id AND public.is_organizer_member(e.organizer_id)
+     ) THEN
+    RAISE EXCEPTION 'Unauthorized: ticket does not belong to your organization';
+  END IF;
+
+  IF v_ticket.status = 'checked_in' THEN
+    v_result := 'already_checked_in';
+    v_msg := 'PASSBACK REJECTED: Ticket was already checked in at ' || to_char(v_ticket.checked_in_at, 'HH24:MI:SS') || ' at ' || COALESCE(v_ticket.gate, 'Gate Alpha');
+    INSERT INTO public.check_ins (
+      ticket_id, ticket_code, event_id, staff_name, scanner_user_id, gate, result, message
+    ) VALUES (
+      v_ticket.id, v_ticket.ticket_code, v_ticket.event_id, p_staff_name, p_scanner_user_id, p_gate, v_result, v_msg
+    );
+    RETURN jsonb_build_object('success', false, 'result', v_result, 'message', v_msg, 'ticket', row_to_json(v_ticket));
+  ELSIF v_ticket.status IN ('refunded', 'cancelled', 'revoked') THEN
+    v_result := 'refunded';
+    v_msg := 'ADMISSION DENIED: Ticket has been ' || v_ticket.status || '.';
+    INSERT INTO public.check_ins (
+      ticket_id, ticket_code, event_id, staff_name, scanner_user_id, gate, result, message
+    ) VALUES (
+      v_ticket.id, v_ticket.ticket_code, v_ticket.event_id, p_staff_name, p_scanner_user_id, p_gate, v_result, v_msg
+    );
+    RETURN jsonb_build_object('success', false, 'result', v_result, 'message', v_msg);
+  END IF;
+
+  UPDATE public.tickets
+  SET status = 'checked_in',
+      checked_in_at = timezone('utc'::text, now()),
+      checked_in_by = p_staff_name,
+      gate = p_gate,
+      updated_at = timezone('utc'::text, now())
+  WHERE id = v_ticket.id;
+
+  INSERT INTO public.check_ins (
+    ticket_id, ticket_code, event_id, staff_name, scanner_user_id, gate, result, message
+  ) VALUES (
+    v_ticket.id, v_ticket.ticket_code, v_ticket.event_id, p_staff_name, p_scanner_user_id, p_gate, 'valid', 'Access Granted: Verified Attendee Pass.'
+  );
+
+  RETURN jsonb_build_object(
+    'success', true,
+    'result', 'valid',
+    'message', 'Approved: Welcome ' || v_ticket.attendee_name || '!',
+    'attendeeName', v_ticket.attendee_name,
+    'tierName', (SELECT name FROM public.ticket_tiers WHERE id = v_ticket.tier_id)
+  );
+END;
+$$;
+
+-- Revoke Supabase default anon grants on newly created operational & audit tables
+REVOKE ALL ON TABLE
+  public.organizer_integrations,
+  public.custom_webhooks,
+  public.webhook_delivery_logs,
+  public.venue_rfps,
+  public.marketing_campaigns,
+  public.priority_tasks,
+  public.activity_feed,
+  public.integration_webhook_events,
+  public.email_delivery_logs,
+  public.cookie_consent_records,
+  public.security_key_rotations
+FROM PUBLIC, anon;
+
 -- Table grants for authenticated sessions (gated by RLS)
 GRANT SELECT, INSERT, UPDATE, DELETE ON
   public.organizer_integrations,
@@ -1142,6 +1253,15 @@ GRANT SELECT ON
 TO authenticated;
 
 -- Least-privilege RPC execution grants
+REVOKE ALL ON FUNCTION public.record_ticket_scan(TEXT, TEXT, TEXT, UUID) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.record_ticket_scan(TEXT, TEXT, TEXT, UUID) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.process_wristband_charge(TEXT, BIGINT, TEXT, UUID) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.process_wristband_charge(TEXT, BIGINT, TEXT, UUID) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.has_confirmed_bank_details(UUID) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.has_confirmed_bank_details(UUID) TO authenticated, service_role;
+
 REVOKE ALL ON FUNCTION public.transfer_ticket(UUID, TEXT, TEXT) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.transfer_ticket(UUID, TEXT, TEXT) TO authenticated, service_role;
 

@@ -96,14 +96,14 @@ export const EditEventModal: React.FC<EditEventModalProps> = ({
     setTickets(prev => prev.filter((_, i) => i !== index));
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
     const minPriceMinor = tickets.length > 0 
       ? Math.min(...tickets.map(t => t.priceMinor))
       : 0;
 
-    const updated = store.updateEvent(event.id, {
+    const res = await store.updateEventAsync(event.id, {
       title,
       shortSummary,
       description,
@@ -126,9 +126,12 @@ export const EditEventModal: React.FC<EditEventModalProps> = ({
       minPriceMinor,
     });
 
-    if (updated) {
-      onSave(updated);
+    if (!res.success || !res.event) {
+      setTierWarning(res.error || 'Failed to update event in Supabase.');
+      return;
     }
+
+    onSave(res.event);
   };
 
   return (

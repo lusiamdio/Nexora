@@ -828,7 +828,7 @@ BEGIN
   -- Verify caller is authorized to operate gate scanner
   IF auth.role() IS DISTINCT FROM 'service_role'
      AND NOT public.is_admin()
-     AND public.current_user_role() NOT IN ('scanner', 'gate_supervisor', 'organizer') THEN
+     AND COALESCE(public.current_user_role()::text, '') NOT IN ('scanner', 'gate_supervisor', 'organizer') THEN
     RAISE EXCEPTION 'Unauthorized gate scanner operation';
   END IF;
 
@@ -1290,9 +1290,7 @@ CREATE POLICY "Org owners and admins manage team members"
 -- ----------------------------------------------------------------------------
 CREATE POLICY "Public events readable by everyone"
   ON public.events FOR SELECT
-  USING (status = 'published' OR public.is_admin() OR organizer_id IN (
-    SELECT id FROM public.organizer_profiles WHERE owner_id = auth.uid()
-  ));
+  USING (status = 'published' OR public.is_admin() OR public.is_organizer_member(organizer_id));
 
 CREATE POLICY "Organizers can create events"
   ON public.events FOR INSERT
@@ -2361,7 +2359,13 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.has_confirmed_bank_details(UUID) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.record_ticket_scan(TEXT, TEXT, TEXT, UUID) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.record_ticket_scan(TEXT, TEXT, TEXT, UUID) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.process_wristband_charge(TEXT, BIGINT, TEXT, UUID) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.process_wristband_charge(TEXT, BIGINT, TEXT, UUID) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.has_confirmed_bank_details(UUID) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.has_confirmed_bank_details(UUID) TO authenticated, service_role;
 
 REVOKE ALL ON FUNCTION public.can_organizer_receive_payment(UUID, BIGINT) FROM PUBLIC;

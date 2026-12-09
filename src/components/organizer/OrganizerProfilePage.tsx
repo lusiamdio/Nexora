@@ -36,7 +36,6 @@ import {
 } from 'lucide-react';
 import { OrganizerProfile, Event } from '../../types';
 import { store } from '../../lib/store';
-import { upsertOrganizerBankDetailsInSupabase } from '../../lib/supabase';
 import heroFestivalImg from '../../assets/images/hero_afro_festival_1791591623547.jpg';
 import techSummitImg from '../../assets/images/event_tech_summit_1791591635169.jpg';
 import culinaryWineImg from '../../assets/images/event_culinary_wine_1791591643928.jpg';
@@ -185,23 +184,6 @@ export const OrganizerProfilePage: React.FC<OrganizerProfilePageProps> = ({
     setErrorMsg(null);
 
     try {
-      const supabaseResult = await upsertOrganizerBankDetailsInSupabase({
-        organizerId: organizer.id,
-        bankName: bankName.trim(),
-        accountHolder: accountHolder.trim(),
-        accountNumber: accountNumber.trim(),
-        confirmAccountNumber: confirmAccountNumber.trim(),
-        branchCode: branchCode.trim(),
-        accountType,
-        confirmed: true,
-      });
-
-      if (supabaseResult.error) {
-        setErrorMsg(supabaseResult.error);
-        setActiveTab('banking');
-        return;
-      }
-
       const updates: Partial<OrganizerProfile> = {
         name: name.trim(),
         legalEntityName: legalEntityName.trim(),
@@ -233,10 +215,15 @@ export const OrganizerProfilePage: React.FC<OrganizerProfilePageProps> = ({
         },
       };
 
-      const result = store.updateOrganizerProfile(organizer.id, updates);
-      if (result) {
+      const syncRes = await store.updateOrganizerProfileAsync(organizer.id, updates);
+      if (syncRes.error) {
+        setErrorMsg(syncRes.error);
+        return;
+      }
+
+      if (syncRes.organizer) {
         setSavedSuccess(true);
-        onSaved(result);
+        onSaved(syncRes.organizer);
         setTimeout(() => setSavedSuccess(false), 3000);
       } else {
         setErrorMsg('Failed to persist profile changes. Please try again.');
