@@ -176,26 +176,26 @@ test('production API protects admin rotation and validates inputs without paymen
   assert.ok((sitemapRes.headers.get('content-type') || '').includes('application/xml'));
   const sitemapBody = await sitemapRes.text();
   assert.ok(sitemapBody.includes('<urlset'));
-  assert.ok(sitemapBody.includes('/events/cape-town-vibes-festival-2026'));
   assert.ok(sitemapBody.includes('/terms'));
+  assert.ok(!sitemapBody.includes('cape-town-vibes-festival-2026'));
 
-  const legacyEventRedirect = await fetch(`${base}/?event=evt-cape-town-vibes-2026`, { redirect: 'manual' });
+  const legacyEventRedirect = await fetch(`${base}/?event=live-event-slug`, { redirect: 'manual' });
   assert.equal(legacyEventRedirect.status, 301);
-  assert.equal(legacyEventRedirect.headers.get('location'), '/events/cape-town-vibes-festival-2026');
+  assert.equal(legacyEventRedirect.headers.get('location'), '/events/live-event-slug');
 
-  const singularRedirect = await fetch(`${base}/event/evt-africa-tech-summit-2026`, { redirect: 'manual' });
+  const singularRedirect = await fetch(`${base}/event/live-summit-2026`, { redirect: 'manual' });
   assert.equal(singularRedirect.status, 301);
-  assert.equal(singularRedirect.headers.get('location'), '/events/africa-tech-innovation-summit-nairobi-2026');
+  assert.equal(singularRedirect.headers.get('location'), '/events/live-summit-2026');
 
   const termsRedirect = await fetch(`${base}/legal/terms`, { redirect: 'manual' });
   assert.equal(termsRedirect.status, 301);
   assert.equal(termsRedirect.headers.get('location'), '/terms');
 
-  const eventHtmlRes = await fetch(`${base}/events/cape-town-vibes-festival-2026`);
+  const eventHtmlRes = await fetch(`${base}/events/live-event-slug`);
   if (eventHtmlRes.status === 200) {
     const eventHtml = await eventHtmlRes.text();
-    assert.ok(eventHtml.includes('Cape Town Vibes Festival 2026'));
-    assert.ok(eventHtml.includes('/events/cape-town-vibes-festival-2026'));
+    assert.ok(eventHtml.includes('Live Event Tickets'));
+    assert.ok(eventHtml.includes('/events/live-event-slug'));
   }
 
   // 13. Quicket endpoints enforce validation, usertoken auth guards, and fail closed when unconfigured
@@ -674,7 +674,7 @@ test('security headers, prototype pollution filtering, and partitioned cookie co
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           customerEmail: 'fan@nexora.events',
-          eventTitle: 'Cape Town Vibes 2026',
+          eventTitle: 'Live Summit Test Event',
           orderReference: 'NX-123456-AB',
         }),
       })
@@ -691,7 +691,7 @@ test('security headers, prototype pollution filtering, and partitioned cookie co
     body: JSON.stringify({
       customerEmail: 'fan@nexora.events',
       customerName: 'Thabo',
-      eventTitle: 'Cape Town Vibes 2026',
+      eventTitle: 'Live Summit Test Event',
       orderReference: 'NX-123456-AB',
       tickets: [{ ticketCode: 'NX-TKT-001', tierName: 'VIP' }],
     }),

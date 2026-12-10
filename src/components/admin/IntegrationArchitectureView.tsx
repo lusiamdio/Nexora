@@ -40,7 +40,6 @@ import {
   Info
 } from 'lucide-react';
 import { formatCurrency } from '../../lib/currencies';
-import { generateRandomHex } from '../../lib/security';
 
 interface IntegrationArchitectureViewProps {
   isDark: boolean;
@@ -137,7 +136,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: true,
       authType: 'API Key / Secret',
       rateLimitPerMin: 1800,
-      monthlyVolume: '26,400 Transactions',
+      monthlyVolume: 'Live Checkout & Connect',
       integrationFlowSummary: 'Nexora checkout → Stripe Checkout Session → 3D Secure → Webhook checkout.session.completed → Escrow ledger credit → Ticket release'
     },
 
@@ -157,7 +156,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: true,
       authType: 'API Key / Secret',
       rateLimitPerMin: 3000,
-      monthlyVolume: '142,000 Emails',
+      monthlyVolume: 'Transactional Email Adapter',
       integrationFlowSummary: 'Order status marked "paid" → Job Queue dispatches SendGrid template → Attendee receives PDF ticket with cryptographic barcode'
     },
     {
@@ -175,7 +174,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: true,
       authType: 'API Key / Secret',
       rateLimitPerMin: 5000,
-      monthlyVolume: '88,000 Emails',
+      monthlyVolume: 'Broadcast Email Fallback',
       integrationFlowSummary: 'Broadcast trigger → SES batch dispatch via Cape Town region → SQS bounce processing → Delivery status recorded in DB'
     },
     {
@@ -193,7 +192,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: true,
       authType: 'API Key / Secret',
       rateLimitPerMin: 1200,
-      monthlyVolume: '54,000 SMS',
+      monthlyVolume: 'OTP & Carrier SMS Rail',
       integrationFlowSummary: 'Emergency schedule modification or gate delay → Twilio SMS queue → SMS dispatches with localized sender ID → Delivery receipt logged'
     },
     {
@@ -211,7 +210,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: true,
       authType: 'OAuth 2.0 PKCE',
       rateLimitPerMin: 2000,
-      monthlyVolume: '112,000 Messages',
+      monthlyVolume: 'WhatsApp Pass Delivery',
       integrationFlowSummary: 'Order confirmed → Meta Cloud API dispatches ticket message with QR image attachment → Attendee saves to phone photos'
     },
     {
@@ -229,7 +228,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: false,
       authType: 'API Key / Secret',
       rateLimitPerMin: 10000,
-      monthlyVolume: '320,000 Pushes',
+      monthlyVolume: 'Realtime Push Fabric',
       integrationFlowSummary: 'Turnstile check-in event → FCM data packet sent to Organizer dashboard → Real-time capacity counter updates instantaneously'
     },
 
@@ -249,7 +248,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: false,
       authType: 'API Key / Secret',
       rateLimitPerMin: 4000,
-      monthlyVolume: '185,000 Map Views',
+      monthlyVolume: 'Geocoding & Maps Adapter',
       integrationFlowSummary: 'Organizer types venue name → Google Places suggests address → Geocoding validates coordinates → Interactive venue map rendered'
     },
     {
@@ -267,7 +266,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: false,
       authType: 'API Key / Secret',
       rateLimitPerMin: 2500,
-      monthlyVolume: '62,000 Map Views',
+      monthlyVolume: 'Vector Tiles Adapter',
       integrationFlowSummary: 'Festival blueprint uploaded → Mapbox Studio custom tileset generated → Attendee interactive stage locator rendered'
     },
     {
@@ -285,7 +284,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: false,
       authType: 'OAuth 2.0 PKCE',
       rateLimitPerMin: 1500,
-      monthlyVolume: '45,000 Calendar Adds',
+      monthlyVolume: 'iCal & Calendar Sync',
       integrationFlowSummary: 'Ticket checkout completes → "Add to Google Calendar" link generated → Event stored in attendee calendar with venue address & gate link'
     },
     {
@@ -303,7 +302,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: false,
       authType: 'API Key / Secret',
       rateLimitPerMin: 1000,
-      monthlyVolume: '18,500 Rides Requested',
+      monthlyVolume: 'Transit Deep-Link Adapter',
       integrationFlowSummary: 'Attendee views ticket pass 2 hours before gates open → "Request Uber to Venue" button activates with pre-filled gate coordinates'
     },
 
@@ -323,7 +322,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: true,
       authType: 'OAuth 2.0 PKCE',
       rateLimitPerMin: 600,
-      monthlyVolume: '24 Hosted Webinars',
+      monthlyVolume: 'Webinar Provisioning',
       integrationFlowSummary: 'Hybrid event created → Nexora server-to-server OAuth creates Zoom Webinar → Attendee receives authorized join URL tied to ticket ID'
     },
     {
@@ -341,7 +340,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: true,
       authType: 'OAuth 2.0 PKCE',
       rateLimitPerMin: 500,
-      monthlyVolume: '12 Corporate Streams',
+      monthlyVolume: 'Enterprise Stream Adapter',
       integrationFlowSummary: 'Enterprise organizer connects Azure tenant → Teams meeting provisioned → Corporate attendees join through single-sign-on'
     },
     {
@@ -359,7 +358,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: false,
       authType: 'API Key / Secret',
       rateLimitPerMin: 1200,
-      monthlyVolume: '8 Festival Livestreams',
+      monthlyVolume: 'HLS Livestream Adapter',
       integrationFlowSummary: 'Organizer provides RTMP stream → Nexora embeds secure player in Attendee Portal restricted to validated ticket holders'
     },
 
@@ -379,7 +378,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: true,
       authType: 'OAuth 2.0 PKCE',
       rateLimitPerMin: 600,
-      monthlyVolume: '38,000 Contacts Synced',
+      monthlyVolume: 'CRM Contact Sync',
       integrationFlowSummary: 'Attendee purchases VIP conference pass → Nexora Integration Layer pushes Contact record to HubSpot with "VIP Attendee" tag'
     },
     {
@@ -397,7 +396,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: true,
       authType: 'OAuth 2.0 PKCE',
       rateLimitPerMin: 400,
-      monthlyVolume: '5,200 Enterprise Records',
+      monthlyVolume: 'Enterprise CRM Adapter',
       integrationFlowSummary: 'Corporate invoice order approved → Salesforce Opportunity marked "Closed Won" → Account manager notified automatically'
     },
     {
@@ -415,7 +414,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: false,
       authType: 'API Key / Secret',
       rateLimitPerMin: 6000,
-      monthlyVolume: '890,000 Analytics Hits',
+      monthlyVolume: 'Ecommerce Attribution',
       integrationFlowSummary: 'Purchase confirmed → Nexora backend sends server-to-server purchase event to GA4 Measurement Protocol with true net revenue'
     },
     {
@@ -433,7 +432,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: false,
       authType: 'API Key / Secret',
       rateLimitPerMin: 2000,
-      monthlyVolume: '78,000 Server Events',
+      monthlyVolume: 'Server Conversions API',
       integrationFlowSummary: 'Ticket checkout completes → Server sends SHA-256 hashed email/phone + purchase value to Meta CAPI → Ad ROAS recorded'
     },
     {
@@ -451,7 +450,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: true,
       authType: 'API Key / Secret',
       rateLimitPerMin: 900,
-      monthlyVolume: '62,000 Sync Operations',
+      monthlyVolume: 'Audience Sync Adapter',
       integrationFlowSummary: 'Attendee opts into newsletter during checkout → Mailchimp API subscribes contact with custom tags for event category'
     },
 
@@ -472,7 +471,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       mcpEnabled: true,
       authType: 'API Key / Secret',
       rateLimitPerMin: 1500,
-      monthlyVolume: '14,800 AI Agent Tool Invocations',
+      monthlyVolume: 'MCP Tool Gateway',
       integrationFlowSummary: 'Nexora event data → Authorized AI or automation workflow → Recommendation or proposed action → Validation and approval → Execution'
     },
     {
@@ -490,7 +489,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: true,
       authType: 'OAuth 2.0 PKCE',
       rateLimitPerMin: 1200,
-      monthlyVolume: '41,000 Zap Triggers',
+      monthlyVolume: 'Webhook Trigger Adapter',
       integrationFlowSummary: 'New order created in Nexora → Webhook fires to Zapier → Organizer’s private Airtable attendee roster updates automatically'
     },
     {
@@ -508,7 +507,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       webhookSupported: true,
       authType: 'API Key / Secret',
       rateLimitPerMin: 3500,
-      monthlyVolume: '96,000 Workflow Steps',
+      monthlyVolume: 'Configured Adapter',
       integrationFlowSummary: 'Event finishes + 24 hours → n8n workflow queries Nexora double-entry ledger → Validates zero active disputes → Queues organizer payout'
     }
   ], [circuitBreakers]);
@@ -549,26 +548,38 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
     );
   };
 
-  // Run Sandbox Simulation
-  const handleRunSandbox = () => {
+  // Live Integration Status Check
+  const handleRunSandbox = async () => {
     setSandboxRunning(true);
     const timestamp = new Date().toLocaleTimeString();
-    
-    setTimeout(() => {
+    try {
+      const startMs = Date.now();
+      const res = await fetch('/api/integrations/status');
+      const latency = Date.now() - startMs;
+      const statusJson = await res.json().catch(() => ({}));
       setSandboxLogs(prev => [
-        `[${timestamp}] Initiating ${sandboxAction} on adapter [${sandboxProvider.toUpperCase()}]...`,
-        `[${timestamp}] Resolving API route: POST /api/integrations/${sandboxProvider}/${sandboxAction}`,
-        `[${timestamp}] Signed with HMAC SHA-256; Nonce: nex_req_${generateRandomHex(4)}`,
-        `[${timestamp}] Upstream response: 200 OK (Latency: 124ms) - Status: COMPLETED`,
-        `[${timestamp}] Nexora Event Bus: Emitted event "integration.adapter.success" to audit ledger.`,
-        ...prev.slice(0, 8)
+        `[${timestamp}] Checking live adapter [${sandboxProvider.toUpperCase()}] via /api/integrations/status...`,
+        `[${timestamp}] Server response: HTTP ${res.status} (${latency}ms) — Stripe Active: ${Boolean(statusJson?.stripe?.active)}`,
+        `[${timestamp}] Supabase Core: ${Boolean(statusJson?.supabase?.coreSchemaReady)}, Quicket Ready: ${Boolean(statusJson?.quicket?.ready)}`,
+        ...prev.slice(0, 8),
       ]);
+      onShowNotification(
+        res.ok ? 'success' : 'warning',
+        res.ok ? 'Live Integration Status Verified' : 'Integration Check Returned Warning',
+        `GET /api/integrations/status returned HTTP ${res.status} in ${latency}ms.`
+      );
+    } catch (err) {
+      setSandboxLogs(prev => [
+        `[${timestamp}] Failed to reach /api/integrations/status: ${(err as Error).message}`,
+        ...prev.slice(0, 8),
+      ]);
+      onShowNotification('error', 'Integration Probe Failed', (err as Error).message);
+    } finally {
       setSandboxRunning(false);
-      onShowNotification('success', 'Sandbox Test Succeeded', `Adapter ${sandboxProvider} returned 200 OK with verified payload.`);
-    }, 700);
+    }
   };
 
-  // Workflow definitions for End-to-End Simulation
+  // Workflow definitions for End-to-End Architecture Inspection
   const workflowDefinitions = [
     {
       id: 'A' as const,
@@ -579,13 +590,13 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
           step: 1,
           name: 'Tier Selection & Inventory Reserve',
           actor: 'Attendee & Nexora Core',
-          desc: 'Attendee selects ticket tier on event page. Nexora verifies stock lock in PostgreSQL and reserves inventory for 10 minutes.',
+          desc: 'Attendee selects ticket tier on event page. Nexora verifies stock lock in PostgreSQL and reserves inventory for 15 minutes.',
           payload: {
             action: 'inventory.reserve',
-            eventId: 'evt-cape-town-vibes-2026',
-            tierId: 'tier-ct-early',
+            eventId: '<event_uuid>',
+            tierId: '<tier_uuid>',
             quantity: 2,
-            lockDurationSec: 600
+            lockDurationSec: 900
           }
         },
         {
@@ -650,10 +661,10 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
           step: 1,
           name: 'Organizer Submission',
           actor: 'Organizer Portal',
-          desc: 'Organizer enters event metadata, date, physical venue name ("Kirstenbosch Botanical Gardens"), and hybrid streaming option.',
+          desc: 'Organizer enters event metadata, date, physical venue name, and hybrid streaming option.',
           payload: {
-            title: 'Cape Town Symphony & Sunset Vibes',
-            venueInput: 'Kirstenbosch National Botanical Garden, Cape Town',
+            title: '<Event Title>',
+            venueInput: '<Verified Venue Address>',
             isHybrid: true,
             capacity: 2500
           }
@@ -766,7 +777,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
             ticketState: 'checked_in',
             checkInTimestamp: new Date().toISOString(),
             fcmBroadcasted: true,
-            hubspotTag: 'Attended: Cape Town Symphony 2026'
+            hubspotTag: 'Attended: <Event Title>'
           }
         }
       ]
@@ -782,10 +793,10 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
           actor: 'Super Admin or Organizer Portal',
           desc: 'Admin initiates partial or full refund for an order due to weather cancellation or customer dispute.',
           payload: {
-            orderId: 'ord-seed-3',
+            orderId: '<order_uuid>',
             refundAmountMinor: 140000,
             currency: 'ZAR',
-            reason: 'Outdoor event rainout'
+            reason: 'Event cancellation / attendee refund'
           }
         },
         {
@@ -848,7 +859,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
           desc: 'Visitor arrives at event page via Instagram campaign. GA4 records view_item event respecting Consent Mode v2 preferences.',
           payload: {
             source: 'instagram_ads',
-            campaign: 'safari_afrobeats_2026',
+            campaign: '<campaign_slug>',
             consentGranted: true,
             ga4Event: 'view_item'
           }
@@ -869,12 +880,12 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
           step: 3,
           name: 'CRM Audience Segmentation',
           actor: 'HubSpot & Mailchimp Connector',
-          desc: 'Attendee record is synchronized to organizer’s HubSpot CRM. Automatically tagged with "Purchased: VIP Afrobeats" and added to post-event drip list.',
+          desc: 'Attendee record is synchronized to organizer’s HubSpot CRM with lifecycle stage and opted-in audience tags.',
           payload: {
             crmProvider: 'HubSpot',
-            contactId: 'hs_usr_99182',
+            contactId: '<hubspot_contact_id>',
             lifecycleStage: 'customer',
-            customTags: ['Cape Town', 'Afrobeats', 'VIP Tier']
+            customTags: ['<City>', '<Category>', '<Tier>']
           }
         },
         {
@@ -1520,9 +1531,9 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
                     <div className="text-[9px] opacity-40">Token bucket burst</div>
                   </div>
                   <div className="p-3 rounded-xl bg-black/30 border border-white/5 font-mono">
-                    <div className="text-[10px] opacity-60">Volume Handled</div>
+                    <div className="text-[10px] opacity-60">Adapter Role</div>
                     <div className="text-sm font-bold text-amber-400 mt-1.5 truncate">{activeProvider.monthlyVolume}</div>
-                    <div className="text-[9px] opacity-40">Past 30 days</div>
+                    <div className="text-[9px] opacity-40">Configured capability</div>
                   </div>
                   <div className="p-3 rounded-xl bg-black/30 border border-white/5 font-mono">
                     <div className="text-[10px] opacity-60">Webhook Support</div>

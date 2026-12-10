@@ -65,6 +65,10 @@ export const CommunityPulse: React.FC<CommunityPulseProps> = ({
     return h.eventId === selectedFilter;
   });
 
+  if (highlights.length === 0) {
+    return null;
+  }
+
   return (
     <section className={`w-full py-16 border-t transition-colors reveal-on-scroll ${
       isDark ? 'bg-[#060608] border-white/10 text-white' : 'bg-neutral-50 border-black/10 text-black'

@@ -800,25 +800,56 @@ export default function App() {
                   }`}>
                     <Search className="w-7 h-7" />
                   </div>
-                  <div className="space-y-1">
-                    <h3 className="text-base font-bold">No events found</h3>
-                    <p className={`text-xs max-w-sm mx-auto ${isDark ? 'text-white/60' : 'text-black/60'}`}>
-                      No experiences matched your current query. Broaden your filters or explore other categories.
-                    </p>
-                  </div>
-                  <button
-                    onClick={() => {
-                      setSearchQuery('');
-                      setSelectedCity('All Cities');
-                      setSelectedCategory('All');
-                      setSelectedFormat('All');
-                    }}
-                    className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer shadow-xs ${
-                      isDark ? 'bg-white text-black hover:bg-neutral-200' : 'bg-black text-white hover:bg-neutral-800'
-                    }`}
-                  >
-                    Clear All Filters
-                  </button>
+                  {events.length === 0 ? (
+                    <>
+                      <div className="space-y-1">
+                        <h3 className="text-base font-bold">No live events published yet</h3>
+                        <p className={`text-xs max-w-md mx-auto ${isDark ? 'text-white/60' : 'text-black/60'}`}>
+                          Events created in Organizer Studio or imported via Quicket Sync will appear here as soon as they are published.
+                        </p>
+                      </div>
+                      {currentUser?.role !== 'attendee' && (
+                        <button
+                          onClick={() => {
+                            if (currentUser?.role === 'organizer' || currentUser?.role === 'admin') {
+                              setActiveView('organizer');
+                            } else {
+                              setAuthMode('signup');
+                              setActiveView('auth');
+                            }
+                            window.scrollTo({ top: 0, behavior: 'smooth' });
+                          }}
+                          className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer shadow-xs ${
+                            isDark ? 'bg-white text-black hover:bg-neutral-200' : 'bg-black text-white hover:bg-neutral-800'
+                          }`}
+                        >
+                          {currentUser ? 'Open Organizer Studio' : 'Launch Your First Event'}
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <div className="space-y-1">
+                        <h3 className="text-base font-bold">No events found</h3>
+                        <p className={`text-xs max-w-sm mx-auto ${isDark ? 'text-white/60' : 'text-black/60'}`}>
+                          No experiences matched your current query. Broaden your filters or explore other categories.
+                        </p>
+                      </div>
+                      <button
+                        onClick={() => {
+                          setSearchQuery('');
+                          setSelectedCity('All Cities');
+                          setSelectedCategory('All');
+                          setSelectedFormat('All');
+                        }}
+                        className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer shadow-xs ${
+                          isDark ? 'bg-white text-black hover:bg-neutral-200' : 'bg-black text-white hover:bg-neutral-800'
+                        }`}
+                      >
+                        Clear All Filters
+                      </button>
+                    </>
+                  )}
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-6 w-full">

@@ -33,16 +33,6 @@ import {
 } from '../types';
 import { getEventEftSettlementInfo } from './eftSettlement';
 
-import heroFestivalImg from '../assets/images/hero_afro_festival_1791591623547.jpg';
-import techSummitImg from '../assets/images/event_tech_summit_1791591635169.jpg';
-import culinaryWineImg from '../assets/images/event_culinary_wine_1791591643928.jpg';
-import artExhibitImg from '../assets/images/event_art_exhibit_1791591654774.jpg';
-import festivalGuideImg from '../assets/images/festival-guide-1920x1080-1.jpg';
-import rockingDaisiesImg from '../assets/images/Rocking-the-Daisies-558x400.jpg';
-import capeTownEtcImg from '../assets/images/CapeTownETC_1280x720-1024x576.png';
-import tourCrowdImg from '../assets/images/S003_Tour_SC_6604.jpg';
-import unsplashAudienceImg from '../assets/images/unsplash-image-uf2nnANWa8Q.webp';
-
 import {
   safeJsonParse,
   generateUniqueId,
@@ -77,12 +67,23 @@ import {
 
 const STORAGE_KEY_PREFIX = 'nexora_db_v6_';
 
-const SHOWCASE_EVENT_IDS = new Set([
+const LEGACY_DEMO_EVENT_IDS = new Set([
   'evt-cape-town-vibes-2026',
   'evt-africa-tech-summit-2026',
   'evt-lagos-gastronomy-2026',
   'evt-joburg-art-biennale-2026',
   'evt-kirstenbosch-amapiano-gala-2026',
+]);
+
+const LEGACY_DEMO_PULSE_IDS = new Set([
+  'pulse-1',
+  'pulse-2',
+  'pulse-3',
+  'pulse-4',
+  'pulse-5',
+  'pulse-6',
+  'pulse-7',
+  'pulse-8',
 ]);
 
 function loadFromStorage<T>(key: string, defaultValue: T): T {
@@ -105,515 +106,13 @@ function saveToStorage<T>(key: string, data: T): void {
 
 const INITIAL_ORGANIZERS: OrganizerProfile[] = [];
 
-const INITIAL_EVENTS: Event[] = [
-  {
-    id: 'evt-cape-town-vibes-2026',
-    slug: 'cape-town-vibes-festival-2026',
-    title: 'Cape Town Vibes Festival 2026',
-    category: 'Concerts & Music',
-    format: 'in_person',
-    description: `Cape Town Vibes returns for its flagship spring edition at the iconic Green Point Track, framed by the majestic silhouette of Table Mountain.\n\nExperience two stages of cutting-edge Amapiano, Afro House, Neo-Soul, and live brass bands with international headline acts and premier South African talent. Featuring artisanal food markets, craft cocktail gardens, and interactive creative installations.`,
-    shortSummary: 'The premier open-air festival celebrating African electronic and live music under Table Mountain.',
-    coverImage: heroFestivalImg,
-    gallery: [heroFestivalImg, artExhibitImg],
-    startDate: '2026-11-14T14:00:00Z',
-    endDate: '2026-11-15T02:00:00Z',
-    timezone: 'Africa/Johannesburg',
-    venue: {
-      name: 'Green Point Amphitheatre & Track',
-      address: '11 Fritz Sonnenberg Road, Green Point',
-      city: 'Cape Town',
-      country: 'South Africa',
-      postalCode: '8051',
-      coordinates: { lat: -33.9056, lng: 18.4116 },
-    },
-    organizer: {
-      id: 'org-cape-vibes',
-      name: 'Cape Town Vibes Live Ltd',
-      verified: true,
-      rating: 4.9,
-      bio: 'Leading premier live music and festival curator in Southern Africa.',
-    },
-    tickets: [
-      {
-        id: 'tier-ct-early',
-        eventId: 'evt-cape-town-vibes-2026',
-        name: 'General Admission — Phase 1',
-        description: 'Full festival access to Main Stage and Beats Garden. Cashless wristband included.',
-        priceMinor: 35000, // R350.00
-        currency: 'ZAR',
-        capacity: 1500,
-        remaining: 342,
-        minPerOrder: 1,
-        maxPerOrder: 6,
-        salesStart: '2026-08-01T00:00:00Z',
-        salesEnd: '2026-11-14T12:00:00Z',
-        status: 'active',
-      },
-      {
-        id: 'tier-ct-vip',
-        eventId: 'evt-cape-town-vibes-2026',
-        name: 'VIP Terrace Deck',
-        description: 'Elevated viewing deck, private lounge bar, dedicated express gate entry, and luxury restrooms.',
-        priceMinor: 85000, // R850.00
-        currency: 'ZAR',
-        capacity: 350,
-        remaining: 68,
-        minPerOrder: 1,
-        maxPerOrder: 4,
-        salesStart: '2026-08-01T00:00:00Z',
-        salesEnd: '2026-11-14T12:00:00Z',
-        status: 'active',
-      },
-      {
-        id: 'tier-ct-backstage',
-        eventId: 'evt-cape-town-vibes-2026',
-        name: 'Backstage Artist Lounge',
-        description: 'Exclusive backstage pass, complimentary gourmet food station, and artist hospitality lounge access.',
-        priceMinor: 175000, // R1,750.00
-        currency: 'ZAR',
-        capacity: 50,
-        remaining: 7,
-        minPerOrder: 1,
-        maxPerOrder: 2,
-        salesStart: '2026-08-01T00:00:00Z',
-        salesEnd: '2026-11-14T12:00:00Z',
-        status: 'active',
-      },
-    ],
-    status: 'published',
-    featured: true,
-    ageRestriction: '18+ ID required at gate',
-    refundPolicy: 'Full refund available up to 7 days before the event. Booking fee is non-refundable.',
-    tags: ['Amapiano', 'Live Music', 'Outdoor', 'Cape Town', 'Afro House'],
-    currency: 'ZAR',
-    minPriceMinor: 35000,
-    agenda: [
-      { time: '14:00', title: 'Gates Open & Sunken Garden Acoustic Sessions', stage: 'Stage B (Garden)' },
-      { time: '16:30', title: 'Sunset Deep House Showcase', stage: 'Main Stage' },
-      { time: '19:00', title: 'Mainstage Amapiano Symphony Live', stage: 'Main Stage' },
-      { time: '22:00', title: 'International Headline B2B Performance', stage: 'Main Stage' },
-      { time: '01:30', title: 'Closing Fireworks & Outro Set', stage: 'Main Stage' },
-    ],
-    performers: [
-      { name: 'Kabza De Small & Friends', role: 'Mainstage Headliner' },
-      { name: 'Sio & Sun-El Musician', role: 'Live Vocal Showcase' },
-      { name: 'Karyendasoul', role: 'Afro-Tech Masterclass' },
-    ],
-  },
-  {
-    id: 'evt-africa-tech-summit-2026',
-    slug: 'africa-tech-innovation-summit-nairobi-2026',
-    title: 'Africa Tech Innovation Summit 2026',
-    category: 'Tech & Innovation',
-    format: 'hybrid',
-    description: `The Silicon Savannah welcomes 3,000 global founders, corporate venture leaders, and engineers to Nairobi for the 8th annual Africa Tech Innovation Summit.\n\nKey themes include FinTech infrastructure, Artificial Intelligence for agriculture & health, cross-border African commerce, and venture capital syndicates across Kenya, Nigeria, and South Africa.`,
-    shortSummary: 'East Africa’s foremost enterprise technology and investment summit at Radisson Arboretum.',
-    coverImage: techSummitImg,
-    gallery: [techSummitImg],
-    startDate: '2026-10-22T08:00:00Z',
-    endDate: '2026-10-24T18:00:00Z',
-    timezone: 'Africa/Nairobi',
-    venue: {
-      name: 'Radisson Blu & Arboretum Convention Center',
-      address: 'Elgon Road, Upper Hill',
-      city: 'Nairobi',
-      country: 'Kenya',
-      coordinates: { lat: -1.2991, lng: 36.8182 },
-    },
-    virtualUrl: 'https://stream.nexora.events/nairobi-tech-summit-2026',
-    organizer: {
-      id: 'org-tech-africa',
-      name: 'Africa Tech Vanguard',
-      verified: true,
-      rating: 4.8,
-      bio: 'Premier technology convening platform bridging African tech to global capital.',
-    },
-    tickets: [
-      {
-        id: 'tier-ke-standard',
-        eventId: 'evt-africa-tech-summit-2026',
-        name: 'Delegate Pass (In-Person)',
-        description: 'Access to 3-day keynotes, expo hall, startup demo day, and networking lunches.',
-        priceMinor: 1500000,
-        currency: 'KES',
-        capacity: 1200,
-        remaining: 410,
-        minPerOrder: 1,
-        maxPerOrder: 10,
-        salesStart: '2026-07-01T00:00:00Z',
-        salesEnd: '2026-10-22T08:00:00Z',
-        status: 'active',
-      },
-      {
-        id: 'tier-ke-investor',
-        eventId: 'evt-africa-tech-summit-2026',
-        name: 'Investor & VIP Pass',
-        description: 'Exclusive 1-on-1 founder deal lounge, closed-door LP/GP breakfast, and gala dinner.',
-        priceMinor: 4500000,
-        currency: 'KES',
-        capacity: 250,
-        remaining: 43,
-        minPerOrder: 1,
-        maxPerOrder: 5,
-        salesStart: '2026-07-01T00:00:00Z',
-        salesEnd: '2026-10-22T08:00:00Z',
-        status: 'active',
-      },
-      {
-        id: 'tier-ke-virtual',
-        eventId: 'evt-africa-tech-summit-2026',
-        name: 'Virtual Global Pass',
-        description: 'Live interactive streaming of all stages, digital slide deck downloads, and online chat.',
-        priceMinor: 350000,
-        currency: 'KES',
-        capacity: 5000,
-        remaining: 3820,
-        minPerOrder: 1,
-        maxPerOrder: 10,
-        salesStart: '2026-07-01T00:00:00Z',
-        salesEnd: '2026-10-24T12:00:00Z',
-        status: 'active',
-      },
-    ],
-    status: 'published',
-    featured: true,
-    ageRestriction: 'Professional conference. All attendees welcome.',
-    refundPolicy: 'Refunds permitted up to 14 days prior to conference opening.',
-    tags: ['Tech', 'Venture Capital', 'Cloud', 'Fintech', 'Nairobi'],
-    currency: 'KES',
-    minPriceMinor: 350000,
-    agenda: [
-      { time: '08:30', title: 'Registration & Barista Networking', speaker: 'Welcome Desk', stage: 'Plenary A' },
-      { time: '09:30', title: 'Keynote: Africa’s Digital Sovereign Infrastructure', speaker: 'Amina Mohamed', stage: 'Plenary A' },
-      { time: '11:15', title: 'Cross-Border Real-Time Settlement Panel', speaker: 'Fintech Leaders', stage: 'Hall 2' },
-      { time: '14:00', title: 'Pitch Arena: Top 15 Seed Startups', speaker: 'Founders', stage: 'Pitch Stage' },
-    ],
-  },
-  {
-    id: 'evt-lagos-gastronomy-2026',
-    slug: 'lagos-epicurean-wine-pairing-soiree-2026',
-    title: 'Lagos Waterfront Gastronomy & Wine Soirée',
-    category: 'Food & Wine',
-    format: 'in_person',
-    description: `An unforgettable evening celebrating contemporary West African Haute Cuisine paired with award-winning wines on the Victoria Island waterfront.`,
-    shortSummary: '7-course Pan-African fine dining tasting experience over Victoria Island lagoon.',
-    coverImage: culinaryWineImg,
-    gallery: [culinaryWineImg],
-    startDate: '2026-12-05T18:30:00Z',
-    endDate: '2026-12-05T23:30:00Z',
-    timezone: 'Africa/Lagos',
-    venue: {
-      name: 'The Lighthouse Lagoon Terrace',
-      address: 'Plot 14B Ozumba Mbadiwe Ave, Victoria Island',
-      city: 'Lagos',
-      country: 'Nigeria',
-      coordinates: { lat: 6.4281, lng: 3.4219 },
-    },
-    organizer: {
-      id: 'org-lagos-epicure',
-      name: 'Eko Epicurean Guild',
-      verified: true,
-      rating: 5.0,
-      bio: 'Pioneers of upscale modern African culinary arts and private wine salons.',
-    },
-    tickets: [
-      {
-        id: 'tier-ng-single',
-        eventId: 'evt-lagos-gastronomy-2026',
-        name: 'Single Guest Experience',
-        description: 'Full 7-course chef tasting menu, sommelier wine pairing, and welcome champagne.',
-        priceMinor: 6500000,
-        currency: 'NGN',
-        capacity: 120,
-        remaining: 28,
-        minPerOrder: 1,
-        maxPerOrder: 4,
-        salesStart: '2026-09-01T00:00:00Z',
-        salesEnd: '2026-12-05T14:00:00Z',
-        status: 'active',
-      },
-    ],
-    status: 'published',
-    featured: true,
-    ageRestriction: '21+ Only. Smart Elegant Dress Code.',
-    refundPolicy: 'Non-refundable due to fresh chef preparation. Ticket transfers permitted.',
-    tags: ['Fine Dining', 'Wine Tasting', 'Lagos', 'Culinary'],
-    currency: 'NGN',
-    minPriceMinor: 6500000,
-  },
-  {
-    id: 'evt-joburg-art-biennale-2026',
-    slug: 'rosebank-contemporary-african-art-vernissage-2026',
-    title: 'Johannesburg Contemporary Art Vernissage',
-    category: 'Arts & Culture',
-    format: 'in_person',
-    description: `Opening vernissage for the 2026 Pan-African Contemporary Art survey in Rosebank.`,
-    shortSummary: 'Private gallery opening showcasing monumental contemporary African visual artists.',
-    coverImage: artExhibitImg,
-    gallery: [artExhibitImg],
-    startDate: '2026-11-28T17:00:00Z',
-    endDate: '2026-11-28T22:00:00Z',
-    timezone: 'Africa/Johannesburg',
-    venue: {
-      name: 'The Keyes Art Mile Pavilion',
-      address: '19 Keyes Avenue, Rosebank',
-      city: 'Johannesburg',
-      country: 'South Africa',
-      postalCode: '2196',
-      coordinates: { lat: -26.1482, lng: 28.0384 },
-    },
-    organizer: {
-      id: 'org-joburg-arts',
-      name: 'Rosebank Art Pavilion',
-      verified: true,
-      rating: 4.9,
-    },
-    tickets: [
-      {
-        id: 'tier-jb-standard',
-        eventId: 'evt-joburg-art-biennale-2026',
-        name: 'Opening Night Vernissage Pass',
-        description: 'Exhibition entry, curator talk, MCC sparkling wine reception, and catalog.',
-        priceMinor: 25000,
-        currency: 'ZAR',
-        capacity: 400,
-        remaining: 112,
-        minPerOrder: 1,
-        maxPerOrder: 4,
-        salesStart: '2026-09-01T00:00:00Z',
-        salesEnd: '2026-11-28T16:00:00Z',
-        status: 'active',
-      },
-    ],
-    status: 'published',
-    featured: true,
-    refundPolicy: 'Full refund up to 48 hours prior to exhibition opening.',
-    tags: ['Art Gallery', 'Johannesburg', 'Culture'],
-    currency: 'ZAR',
-    minPriceMinor: 25000,
-  },
-  {
-    id: 'evt-kirstenbosch-amapiano-gala-2026',
-    slug: 'kirstenbosch-sunset-amapiano-orchestra-2026',
-    title: 'Kirstenbosch Sunset Amapiano Orchestral Gala',
-    category: 'Concerts & Music',
-    format: 'in_person',
-    description: `A sold-out monumental collaboration between the Cape Town Philharmonic Orchestra and premier African electronic producers at the world-famous Kirstenbosch Botanical Gardens.\n\nPerforming reimagined symphonic arrangements of iconic Amapiano compositions at golden hour against the eastern slopes of Table Mountain. Every tier has reached strict venue fire capacity. Join the waitlist to be automatically alerted if production holds or refunded tickets are released.`,
-    shortSummary: 'SOLD OUT: 60-piece symphony orchestra meets modern African electronic beats.',
-    coverImage: festivalGuideImg,
-    gallery: [festivalGuideImg, heroFestivalImg],
-    startDate: '2026-11-21T16:00:00Z',
-    endDate: '2026-11-21T21:30:00Z',
-    timezone: 'Africa/Johannesburg',
-    venue: {
-      name: 'Kirstenbosch National Botanical Gardens Amphitheatre',
-      address: 'Rhodes Drive, Newlands',
-      city: 'Cape Town',
-      country: 'South Africa',
-      postalCode: '7735',
-      coordinates: { lat: -33.9875, lng: 18.4326 },
-    },
-    organizer: {
-      id: 'org-cape-vibes',
-      name: 'Cape Town Vibes Live Ltd',
-      verified: true,
-      rating: 5.0,
-      bio: 'Leading premier live music and festival curator in Southern Africa.',
-    },
-    tickets: [
-      {
-        id: 'tier-kb-lawn',
-        eventId: 'evt-kirstenbosch-amapiano-gala-2026',
-        name: 'Botanical Lawn General Admission',
-        description: 'Open lawn picnic seating with full acoustic amphitheatre sightlines.',
-        priceMinor: 48000, // R480.00
-        currency: 'ZAR',
-        capacity: 2200,
-        remaining: 0,
-        minPerOrder: 1,
-        maxPerOrder: 4,
-        salesStart: '2026-07-01T00:00:00Z',
-        salesEnd: '2026-11-21T14:00:00Z',
-        status: 'sold_out',
-      },
-      {
-        id: 'tier-kb-golden',
-        eventId: 'evt-kirstenbosch-amapiano-gala-2026',
-        name: 'Golden Circle Terrace & Wine Reserve',
-        description: 'Prime front terrace tier, estate wine tasting box, and dedicated gate hospitality lane.',
-        priceMinor: 95000, // R950.00
-        currency: 'ZAR',
-        capacity: 400,
-        remaining: 0,
-        minPerOrder: 1,
-        maxPerOrder: 2,
-        salesStart: '2026-07-01T00:00:00Z',
-        salesEnd: '2026-11-21T14:00:00Z',
-        status: 'sold_out',
-      },
-    ],
-    status: 'published',
-    featured: true,
-    ageRestriction: 'All ages welcome. Children under 6 free on lap.',
-    refundPolicy: 'Non-refundable within 14 days of performance.',
-    tags: ['Amapiano', 'Symphony', 'Sold Out', 'Cape Town', 'Outdoor'],
-    currency: 'ZAR',
-    minPriceMinor: 48000,
-    capacityCap: 2600,
-  },
-];
+const INITIAL_EVENTS: Event[] = [];
 
 const INITIAL_WAITLIST_ENTRIES: WaitlistEntry[] = [];
 
 const INITIAL_WRISTBANDS: CashlessWristband[] = [];
 
-const INITIAL_COMMUNITY_HIGHLIGHTS: CommunityHighlight[] = [
-  {
-    id: 'pulse-1',
-    eventId: 'evt-cape-town-vibes-2026',
-    eventTitle: 'Cape Town Vibes Festival 2026',
-    authorName: 'Nomvula Dlamini',
-    authorHandle: '@nomvula_vibes',
-    authorAvatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
-    roleBadge: 'VIP Deck Passholder',
-    platform: 'instagram',
-    imageUrl: heroFestivalImg,
-    aspectRatio: 'portrait',
-    quote: 'Unbelievable energy under Table Mountain! Entering with the offline Ed25519 QR pass took literally 2 seconds at Gate 2. Amapiano live symphony is something else. ✨🇿🇦',
-    rating: 5,
-    likesCount: 184,
-    userLiked: true,
-    timestamp: '2 hours ago',
-    city: 'Cape Town'
-  },
-  {
-    id: 'pulse-2',
-    eventId: 'evt-africa-tech-summit-2026',
-    eventTitle: 'Africa Tech Innovation Summit 2026',
-    authorName: 'Kofi Mensah',
-    authorHandle: '@kofi_fintech',
-    authorAvatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
-    roleBadge: 'Keynote Delegate',
-    platform: 'x',
-    imageUrl: techSummitImg,
-    aspectRatio: 'square',
-    quote: 'The energy in Nairobi this week is unmatched. Closed two venture syndicate talks before lunch. Seamless badge check-in with NFC tap on my phone.',
-    rating: 5,
-    likesCount: 98,
-    userLiked: false,
-    timestamp: '5 hours ago',
-    city: 'Nairobi'
-  },
-  {
-    id: 'pulse-3',
-    eventId: 'evt-lagos-gastronomy-2026',
-    eventTitle: 'Lagos Waterfront Gastronomy & Wine Soirée',
-    authorName: 'Amina Bello',
-    authorHandle: '@amina_eats',
-    authorAvatar: 'https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150&auto=format&fit=crop&q=80',
-    roleBadge: "Chef's Table Guest",
-    platform: 'instagram',
-    imageUrl: culinaryWineImg,
-    aspectRatio: 'tall',
-    quote: '7-course tasting on the Victoria Island lagoon. The suya-crusted wagyu paired with Stellenbosch Pinotage was pure poetry. Flawless ticketing experience!',
-    rating: 5,
-    likesCount: 245,
-    userLiked: false,
-    timestamp: 'Yesterday',
-    city: 'Lagos'
-  },
-  {
-    id: 'pulse-4',
-    eventId: 'evt-joburg-art-biennale-2026',
-    eventTitle: 'Johannesburg Contemporary Art Vernissage',
-    authorName: 'Lerato Khumalo',
-    authorHandle: '@lerato_contemporary',
-    authorAvatar: 'https://images.unsplash.com/photo-1524504388940-b1c1722653e1?w=150&auto=format&fit=crop&q=80',
-    roleBadge: 'Art Collector Pass',
-    platform: 'instagram',
-    imageUrl: artExhibitImg,
-    aspectRatio: 'square',
-    quote: 'Keyes Art Mile alive with Pan-African visionaries. Curators gave an intimate walkthrough before doors opened. Super proud of Southern African talent!',
-    rating: 5,
-    likesCount: 76,
-    userLiked: false,
-    timestamp: '1 day ago',
-    city: 'Johannesburg'
-  },
-  {
-    id: 'pulse-5',
-    eventId: 'evt-kirstenbosch-amapiano-gala-2026',
-    eventTitle: 'Kirstenbosch Sunset Amapiano Gala',
-    authorName: 'Tariq Ben-Youssef',
-    authorHandle: '@tariq_tunes',
-    authorAvatar: 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=150&auto=format&fit=crop&q=80',
-    roleBadge: 'Waitlist Wave 1 Claimed',
-    platform: 'tiktok',
-    imageUrl: festivalGuideImg,
-    aspectRatio: 'tall',
-    quote: 'I was #12 on the Nexora waitlist when extra tickets dropped at 10am. Got instant alert and secured two front-row passes. Best night of 2026!',
-    rating: 5,
-    likesCount: 312,
-    userLiked: true,
-    timestamp: '2 days ago',
-    city: 'Cape Town'
-  },
-  {
-    id: 'pulse-6',
-    eventId: 'evt-cape-town-vibes-2026',
-    eventTitle: 'Cape Town Vibes Festival 2026',
-    authorName: 'Zanele Sithole',
-    authorHandle: '@zanele_sound',
-    authorAvatar: 'https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=150&auto=format&fit=crop&q=80',
-    roleBadge: 'Verified Passholder',
-    platform: 'instagram',
-    imageUrl: rockingDaisiesImg,
-    aspectRatio: 'portrait',
-    quote: 'The sound engineering on the Garden Stage was immaculate. Cashless wristband integration worked without a hitch all night long.',
-    rating: 5,
-    likesCount: 184,
-    userLiked: false,
-    timestamp: '3 days ago',
-    city: 'Cape Town'
-  },
-  {
-    id: 'pulse-7',
-    eventId: 'evt-africa-tech-summit-2026',
-    eventTitle: 'Africa Tech Innovation Summit 2026',
-    authorName: 'David Mwangi',
-    authorHandle: '@david_founder',
-    authorAvatar: 'https://images.unsplash.com/photo-1492562080023-ab3db95bfbce?w=150&auto=format&fit=crop&q=80',
-    roleBadge: 'Founder Pass',
-    platform: 'x',
-    imageUrl: unsplashAudienceImg,
-    aspectRatio: 'square',
-    quote: 'Met 40+ founders across East & West Africa. The hybrid livestream also let our London engineering team participate in real-time.',
-    rating: 5,
-    likesCount: 129,
-    userLiked: false,
-    timestamp: '3 days ago',
-    city: 'Nairobi'
-  },
-  {
-    id: 'pulse-8',
-    eventId: 'evt-lagos-gastronomy-2026',
-    eventTitle: 'Lagos Waterfront Gastronomy & Wine Soirée',
-    authorName: 'Chinedu Okafor',
-    authorHandle: '@chinedu_lifestyle',
-    authorAvatar: 'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?w=150&auto=format&fit=crop&q=80',
-    roleBadge: 'VIP Patron',
-    platform: 'instagram',
-    imageUrl: capeTownEtcImg,
-    aspectRatio: 'portrait',
-    quote: 'Lagos nightlife perfected. The waterfront terrace views + live saxophone accompaniment created an atmosphere like no other.',
-    rating: 5,
-    likesCount: 167,
-    userLiked: false,
-    timestamp: '4 days ago',
-    city: 'Lagos'
-  }
-];
+const INITIAL_COMMUNITY_HIGHLIGHTS: CommunityHighlight[] = [];
 
 const INITIAL_PROMO_CODES: PromoCode[] = [];
 
@@ -939,17 +438,26 @@ class NexoraStore {
 
   private init() {
     this.events = loadFromStorage('events', INITIAL_EVENTS);
-    // Ensure sold out event is included for testing
-    if (!this.events.some(e => e.id === 'evt-kirstenbosch-amapiano-gala-2026')) {
-      const soldOutEvent = INITIAL_EVENTS.find(e => e.id === 'evt-kirstenbosch-amapiano-gala-2026');
-      if (soldOutEvent) {
-        this.events = [soldOutEvent, ...this.events];
-        saveToStorage('events', this.events);
-      }
-    }
-
     this.organizers = loadFromStorage('organizers', []);
     this.promoCodes = loadFromStorage('promos', INITIAL_PROMO_CODES);
+    // One-time cleanup: purge any legacy demo events & fake highlights cached in browser localStorage while preserving live user events
+    if (typeof window !== 'undefined') {
+      try {
+        if (localStorage.getItem('nexora_demo_events_purged_v7') !== 'true') {
+          const cleanedEvents = this.events.filter(e => !LEGACY_DEMO_EVENT_IDS.has(e.id));
+          if (cleanedEvents.length !== this.events.length) {
+            this.events = cleanedEvents;
+            saveToStorage('events', this.events);
+          }
+          const storedHighlights = loadFromStorage<CommunityHighlight[]>('community_highlights', []);
+          const cleanedHighlights = storedHighlights.filter(h => !LEGACY_DEMO_PULSE_IDS.has(h.id));
+          saveToStorage('community_highlights', cleanedHighlights);
+          localStorage.setItem('nexora_demo_events_purged_v7', 'true');
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    }
     // Purge mock telemetry, demo keys, and transaction data across all previous versions
     if (typeof window !== 'undefined') {
       try {
@@ -1036,19 +544,13 @@ class NexoraStore {
     this.userRole = role;
   }
 
-  // Events (Landing page includes showcase events; platform operational consoles use getPlatformEvents)
+  // Events
   public getEvents(): Event[] {
     return [...this.events];
   }
 
   public getPlatformEvents(): Event[] {
-    const activeEventIdsWithSales = new Set([
-      ...this.orders.map(o => o.eventId),
-      ...this.tickets.map(t => t.eventId),
-    ]);
-    return this.events.filter(
-      e => !SHOWCASE_EVENT_IDS.has(e.id) || activeEventIdsWithSales.has(e.id)
-    );
+    return [...this.events];
   }
 
   public getEventById(id: string): Event | undefined {
@@ -1155,8 +657,8 @@ class NexoraStore {
 
     const retainedLocal = this.events.filter((e) => {
       if (remoteIds.has(e.id) || remoteSlugs.has(e.slug)) return false;
-      // Preserve built-in showcase catalog items and purely local unsynced items
-      return SHOWCASE_EVENT_IDS.has(e.id) || !isValidUuid(e.id);
+      // Preserve purely local unsynced items created offline
+      return !isValidUuid(e.id);
     });
 
     this.events = [...remoteEvents, ...retainedLocal];
@@ -1552,8 +1054,8 @@ class NexoraStore {
       totalMinor,
       currency: event.currency,
       paymentStatus: 'created',
-      paymentMethod: 'sandbox',
-      paymentProvider: 'sandbox',
+      paymentMethod: totalMinor <= 0 ? 'nexora_credits' : 'stripe_card',
+      paymentProvider: totalMinor <= 0 ? 'nexora_credits' : 'stripe_card',
       transactionReference: generateTransactionReference(),
       promoCodeApplied: orderInput.promoCode,
       creditsRedeemedTokens,
@@ -2797,10 +2299,6 @@ class NexoraStore {
             'Ticket payments are paused until the organizer adds and confirms their settlement bank account details.',
         };
       }
-      return { allowed: true };
-    }
-
-    if (SHOWCASE_EVENT_IDS.has(event.id)) {
       return { allowed: true };
     }
 
@@ -4447,6 +3945,7 @@ class NexoraStore {
     this.creditVouchers = [];
     tokenizationService.clearAll();
     this.waitlist = [];
+    this.communityHighlights = [];
     this.priorityTasks = [];
     this.marketingCampaigns = [];
     this.venueRFPs = [];
@@ -4464,6 +3963,7 @@ class NexoraStore {
     saveToStorage('credit_transactions', this.creditTransactions);
     saveToStorage('credit_vouchers', this.creditVouchers);
     saveToStorage('waitlist', this.waitlist);
+    saveToStorage('community_highlights', this.communityHighlights);
     saveToStorage('tasks', this.priorityTasks);
     saveToStorage('campaigns', this.marketingCampaigns);
     saveToStorage('venue_rfps', this.venueRFPs);

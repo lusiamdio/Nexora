@@ -186,7 +186,7 @@ export const Hero: React.FC<HeroProps> = ({
         >
           <div className="flex items-center gap-2 interactive-text">
             <span className={`w-1.5 h-1.5 rounded-full ${isDark ? 'bg-white' : 'bg-black'}`} />
-            <span>48,000+ Verified Passes Issued</span>
+            <span>Cryptographic QR Gate Passes</span>
           </div>
           <div className="flex items-center gap-2 interactive-text">
             <span className={`w-1.5 h-1.5 rounded-full ${isDark ? 'bg-white' : 'bg-black'}`} />

@@ -4501,67 +4501,6 @@ interface SeoPageDescriptor {
   priority: string;
 }
 
-const FLAGSHIP_EVENT_SEO_CATALOG: Array<{
-  slug: string;
-  id: string;
-  title: string;
-  description: string;
-  city: string;
-  country: string;
-  startDate: string;
-}> = [
-  {
-    slug: 'cape-town-vibes-festival-2026',
-    id: 'evt-cape-town-vibes-2026',
-    title: 'Cape Town Vibes Festival 2026 | Tickets & Event Info — NEXORA',
-    description:
-      'The premier open-air festival celebrating African electronic and live music under Table Mountain at Green Point Track, Cape Town.',
-    city: 'Cape Town',
-    country: 'South Africa',
-    startDate: '2026-11-14T14:00:00Z',
-  },
-  {
-    slug: 'africa-tech-innovation-summit-nairobi-2026',
-    id: 'evt-africa-tech-summit-2026',
-    title: 'Africa Tech & Innovation Summit Nairobi 2026 | Tickets — NEXORA',
-    description:
-      'Pan-African technology, fintech, AI, and venture summit in Nairobi connecting founders, institutional investors, and enterprise builders.',
-    city: 'Nairobi',
-    country: 'Kenya',
-    startDate: '2026-10-22T08:30:00Z',
-  },
-  {
-    slug: 'lagos-epicurean-wine-pairing-soiree-2026',
-    id: 'evt-lagos-gastronomy-2026',
-    title: 'Lagos Epicurean & Wine Pairing Soirée 2026 | Tickets — NEXORA',
-    description:
-      'Curated luxury culinary showcase and sommelier-led fine wine pairing evening on Victoria Island, Lagos.',
-    city: 'Lagos',
-    country: 'Nigeria',
-    startDate: '2026-11-06T18:00:00Z',
-  },
-  {
-    slug: 'rosebank-contemporary-african-art-vernissage-2026',
-    id: 'evt-joburg-art-biennale-2026',
-    title: 'Rosebank Contemporary African Art Vernissage 2026 — NEXORA',
-    description:
-      'Private gallery preview, sculptural installations, and live curated talks across Johannesburg contemporary art spaces.',
-    city: 'Johannesburg',
-    country: 'South Africa',
-    startDate: '2026-10-16T17:00:00Z',
-  },
-  {
-    slug: 'kirstenbosch-sunset-amapiano-orchestra-2026',
-    id: 'evt-kirstenbosch-amapiano-gala-2026',
-    title: 'Kirstenbosch Sunset Amapiano Orchestra 2026 | Tickets — NEXORA',
-    description:
-      'Symphonic live orchestra fusion with headline Amapiano producers inside Kirstenbosch Botanical Gardens, Cape Town.',
-    city: 'Cape Town',
-    country: 'South Africa',
-    startDate: '2026-12-05T16:30:00Z',
-  },
-];
-
 const STATIC_PUBLIC_SEO_PAGES: SeoPageDescriptor[] = [
   {
     path: '/',
@@ -4649,11 +4588,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   if (req.path === '/' && typeof req.query?.event === 'string' && !req.query?.claimToken) {
     const rawRef = req.query.event.trim();
     if (/^[a-zA-Z0-9_-]{1,120}$/.test(rawRef)) {
-      const matched = FLAGSHIP_EVENT_SEO_CATALOG.find(
-        (evt) => evt.id === rawRef || evt.slug === rawRef
-      );
-      const slug = matched ? matched.slug : rawRef;
-      return res.redirect(301, `/events/${encodeURIComponent(slug)}`);
+      return res.redirect(301, `/events/${encodeURIComponent(rawRef)}`);
     }
   }
 
@@ -4670,19 +4605,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   // Legacy singular /event/<slug> -> 301 /events/<slug>
   const singularEventMatch = req.path.match(/^\/event\/([a-zA-Z0-9_-]{1,120})$/i);
   if (singularEventMatch) {
-    const ref = singularEventMatch[1];
-    const matched = FLAGSHIP_EVENT_SEO_CATALOG.find((evt) => evt.id === ref || evt.slug === ref);
-    return res.redirect(301, `/events/${encodeURIComponent(matched ? matched.slug : ref)}`);
-  }
-
-  // Event ID path -> canonical event slug redirect (/events/evt-cape-town-vibes-2026 -> /events/cape-town-vibes-festival-2026)
-  const pluralEventMatch = req.path.match(/^\/events\/([a-zA-Z0-9_-]{1,120})$/i);
-  if (pluralEventMatch) {
-    const ref = pluralEventMatch[1];
-    const byId = FLAGSHIP_EVENT_SEO_CATALOG.find((evt) => evt.id === ref);
-    if (byId && byId.slug !== ref) {
-      return res.redirect(301, `/events/${encodeURIComponent(byId.slug)}`);
-    }
+    return res.redirect(301, `/events/${encodeURIComponent(singularEventMatch[1])}`);
   }
 
   return next();
@@ -4718,23 +4641,21 @@ app.get('/sitemap.xml', async (req, res) => {
   const baseUrl = resolvePublicBaseUrl(req) || 'https://nexora.events';
   const today = new Date().toISOString().split('T')[0];
 
-  const eventEntries = FLAGSHIP_EVENT_SEO_CATALOG.map((evt) => ({
-    loc: `${baseUrl}/events/${encodeURIComponent(evt.slug)}`,
-    priority: '0.9',
-    changefreq: 'daily',
-  }));
+  const eventEntries: Array<{ loc: string; priority: string; changefreq: string }> = [];
 
-  // Optionally append live published events from Supabase REST when configured
+  // Populate live published events from Supabase REST when configured
   try {
     const { url, anonKey } = getActiveSupabaseEnv();
-    if (anonKey && !anonKey.includes('YOUR_SUPABASE') && isSafeHttpsUrl(url)) {
-      const sbRes = await fetch(`${url}/rest/v1/events?select=slug,id,status&limit=50`, {
-        headers: { apikey: anonKey, Authorization: `Bearer ${anonKey}` },
+    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '';
+    const bearerKey = serviceRoleKey || anonKey;
+    if (bearerKey && !bearerKey.includes('YOUR_SUPABASE') && isSafeHttpsUrl(url)) {
+      const sbRes = await fetch(`${url}/rest/v1/events?select=slug,id,status&limit=100`, {
+        headers: { apikey: bearerKey, Authorization: `Bearer ${bearerKey}` },
         signal: AbortSignal.timeout(1500),
       });
       if (sbRes.ok) {
         const rows = (await sbRes.json()) as Array<{ slug?: string; id?: string; status?: string }>;
-        const seen = new Set(eventEntries.map((item) => item.loc));
+        const seen = new Set<string>();
         for (const row of rows) {
           if (row.status === 'cancelled' || row.status === 'draft') continue;
           const slugCandidate = (row.slug || row.id || '').trim();
@@ -4749,7 +4670,7 @@ app.get('/sitemap.xml', async (req, res) => {
       }
     }
   } catch {
-    // Non-fatal: flagship events & static routes remain indexed cleanly
+    // Non-fatal: static routes remain indexed cleanly
   }
 
   const staticEntries = STATIC_PUBLIC_SEO_PAGES.map((page) => ({
@@ -4802,18 +4723,6 @@ function resolveSeoDescriptorForRequest(reqPath: string): {
   const evtMatch = cleanPath.match(/^\/events\/([^/]+)$/i);
   if (evtMatch) {
     const ref = decodeURIComponent(evtMatch[1]);
-    const matchedEvt = FLAGSHIP_EVENT_SEO_CATALOG.find(
-      (evt) => evt.slug === ref || evt.id === ref
-    );
-    if (matchedEvt) {
-      return {
-        canonicalPath: `/events/${encodeURIComponent(matchedEvt.slug)}`,
-        title: matchedEvt.title,
-        description: matchedEvt.description,
-        indexable: true,
-        ogType: 'event',
-      };
-    }
     return {
       canonicalPath: `/events/${encodeURIComponent(ref)}`,
       title: 'Live Event Tickets — NEXORA Event Commerce Platform',
