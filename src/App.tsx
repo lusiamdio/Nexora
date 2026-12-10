@@ -28,7 +28,6 @@ import { NexoraVenueMap } from './components/maps/NexoraVenueMap';
 import { SearchIntelCard } from './components/maps/GroundedIntelligencePanel';
 import { 
   ShieldCheck, 
-  Smartphone, 
   Zap, 
   MapPin, 
   Search, 
@@ -946,13 +945,13 @@ export default function App() {
                     <div className={`w-10 h-10 rounded-xl flex items-center justify-center font-bold ${
                       isDark ? 'bg-white text-black' : 'bg-black text-white'
                     }`}>
-                      <Smartphone className="w-5 h-5" />
+                      <CreditCard className="w-5 h-5" />
                     </div>
                     <h3 className="text-base font-bold">
-                      Localized African Payment Rails
+                      Global Stripe Card &amp; Wallet Rails
                     </h3>
                     <p className={`text-xs leading-relaxed ${isDark ? 'text-white/60' : 'text-black/60'}`}>
-                      Native support for Safaricom M-Pesa STK Push in East Africa and Stripe global card payments across Visa, Mastercard, and Apple Pay.
+                      Native Stripe Checkout supporting Visa, Mastercard, AMEX, Apple Pay, and Google Pay across Africa and international diaspora audiences.
                     </p>
                   </div>
 
@@ -1077,9 +1076,9 @@ export default function App() {
                     {[
                       {
                         idx: 0,
-                        title: 'Pan-African Payment Engine',
-                        tag: 'Global Cards • M-Pesa STK Push',
-                        desc: 'Native routing via Stripe 3DS and M-Pesa Daraja 2.0 with automatic reconciliation.',
+                        title: 'Global Stripe Payment Engine',
+                        tag: 'Global Cards • Apple & Google Pay',
+                        desc: 'Native routing via Stripe 3DS Checkout and Connect EFT settlement with automatic reconciliation.',
                         icon: CreditCard,
                         stat: '99.98% Auth Rate',
                       },
@@ -1250,8 +1249,8 @@ export default function App() {
 
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
                               {[
-                                { rail: 'STRIPE 3DS', region: 'Global Cards & Apple Pay', latency: '0.7s' },
-                                { rail: 'M-PESA EXPRESS', region: 'Kenya & East Africa STK Push', latency: '1.2s' },
+                                { rail: 'STRIPE 3DS', region: 'Global Cards, Apple Pay & Google Pay', latency: '0.7s' },
+                                { rail: 'STRIPE CONNECT EFT', region: 'Verified T+4 Bank Settlement', latency: 'Auto' },
                               ].map((r) => (
                                 <div key={r.rail} className={`p-4 rounded-xl border text-center space-y-1 ${
                                   isDark ? 'bg-black/60 border-white/10' : 'bg-white border-black/10'
@@ -1512,7 +1511,7 @@ export default function App() {
                         <span>ATTENDEE METRIC: 12,000+</span>
                       </div>
                       <p className={`text-base leading-relaxed font-medium ${isDark ? 'text-white/90' : 'text-black/90'}`}>
-                        "Accepting M-Pesa directly in Kenyan Shillings while giving international attendees instant credit card checkout doubled our early bird velocity in week one. The ledger transparency is unmatched."
+                        "Accepting Kenyan Shillings and international card checkout through Stripe doubled our early bird velocity in week one. The ledger transparency is unmatched."
                       </p>
                     </div>
                     <div className={`pt-5 border-t flex items-center justify-between ${
@@ -1641,7 +1640,7 @@ export default function App() {
                       },
                       {
                         q: 'Which payment methods are natively supported?',
-                        a: 'Attendees can pay using M-Pesa (Kenya & East Africa STK Push) or Stripe (international Visa, Mastercard, AMEX, Apple Pay, and Google Pay). All transactions settle automatically without forcing users to register third-party wallets.',
+                        a: 'Attendees can pay using Stripe Checkout (Visa, Mastercard, AMEX, Apple Pay, and Google Pay) with automatic 3D Secure verification and instant digital pass issuance.',
                       },
                       {
                         q: 'Can we configure tiered ticket releases and strict venue capacity caps?',

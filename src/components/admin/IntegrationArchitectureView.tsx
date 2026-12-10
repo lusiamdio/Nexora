@@ -110,7 +110,6 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
   // Circuit Breakers state that can be toggled
   const [circuitBreakers, setCircuitBreakers] = useState<Record<string, 'closed' | 'half-open' | 'open'>>({
     stripe: 'closed',
-    mpesa_daraja: 'closed',
     sendgrid: 'closed',
     twilio: 'closed',
     whatsapp: 'closed',
@@ -122,7 +121,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
 
   // Providers database with all specifications from user brief
   const providers: ThirdPartyProvider[] = useMemo(() => [
-    // 1. Payments and ticket checkout (P1) — Stripe & M-Pesa only
+    // 1. Payments and ticket checkout (P1) — Stripe only
     {
       id: 'stripe',
       name: 'Stripe International',
@@ -140,24 +139,6 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
       rateLimitPerMin: 1800,
       monthlyVolume: '26,400 Transactions',
       integrationFlowSummary: 'Nexora checkout → Stripe Checkout Session → 3D Secure → Webhook checkout.session.completed → Escrow ledger credit → Ticket release'
-    },
-    {
-      id: 'mpesa_daraja',
-      name: 'M-Pesa Daraja 2.0 (Safaricom)',
-      category: 'payments',
-      priority: 'P1',
-      status: 'operational',
-      description: 'Direct STK Push mobile money rail and B2C payout disbursement in East Africa with instant handset PIN authorization.',
-      capabilities: ['Lipa Na M-Pesa Online (STK Push)', 'B2C Organizer Payouts', 'Callback Verification', 'Reversal API'],
-      supportedRegions: ['Kenya', 'Tanzania', 'Regional Roaming'],
-      supportedCurrencies: ['KES'],
-      latencyMs: 98,
-      circuitBreaker: circuitBreakers.mpesa_daraja || 'closed',
-      webhookSupported: true,
-      authType: 'OAuth 2.0 PKCE',
-      rateLimitPerMin: 3000,
-      monthlyVolume: '31,400 Transactions',
-      integrationFlowSummary: 'Attendee enters Safaricom number → STK Push modal on handset → User enters PIN → Daraja Callback Webhook → Ticket issuance'
     },
 
     // 2. Email, SMS and messaging (P1)
@@ -611,11 +592,11 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
           step: 2,
           name: 'Smart Payment Provider Routing',
           actor: 'Nexora Integration Router',
-          desc: 'Nexora inspects event currency and customer choice, routing card settlements to Stripe 3DS or KES mobile money to M-Pesa Daraja.',
+          desc: 'Nexora inspects event currency and customer choice, routing card and digital wallet settlements through Stripe 3DS Checkout.',
           payload: {
             routingEngine: 'Nexora Smart Gateway Dispatcher',
             selectedProvider: 'Stripe',
-            fallbackProvider: 'M-Pesa Daraja 2.0',
+            rail: 'stripe_card',
             orderAmountMinor: 90000,
             currency: 'ZAR'
           }
@@ -821,8 +802,8 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
         {
           step: 3,
           name: 'Provider Reversal API Call',
-          actor: 'Nexora Integration Layer → Stripe / M-Pesa',
-          desc: 'Nexora issues POST /refunds with idempotent header. Upstream payment provider authorizes reversal to original card or M-Pesa wallet.',
+          actor: 'Nexora Integration Layer → Stripe Refunds API',
+          desc: 'Nexora issues POST /refunds with idempotent header. Stripe authorizes reversal back to the original payment card.',
           payload: {
             provider: 'Stripe',
             refundId: 're_stripe_918204',
@@ -1149,7 +1130,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
                 <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs font-mono">
                   <div className="p-3 rounded-xl bg-black/40 border border-white/10">
                     <div className="font-bold text-amber-400 mb-1">Provider Adapters</div>
-                    <div className="text-[11px] opacity-70">Unified REST & gRPC abstraction over Stripe, M-Pesa, SendGrid, Twilio, etc.</div>
+                    <div className="text-[11px] opacity-70">Unified REST &amp; gRPC abstraction over Stripe, SendGrid, Twilio, and Google Maps.</div>
                   </div>
                   <div className="p-3 rounded-xl bg-black/40 border border-white/10">
                     <div className="font-bold text-purple-400 mb-1">Webhook Processing</div>
@@ -1200,7 +1181,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
                     </div>
                     <p className="text-[11px] opacity-60">Payments, Orders, Inventory, Dynamic Tiers, Escrow & Refunds</p>
                     <div className="text-[10px] text-white/50 pt-1 border-t border-white/5">
-                      Stripe • M-Pesa
+                      Stripe Checkout • Stripe Connect EFT
                     </div>
                   </div>
 
@@ -1309,7 +1290,7 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
                     • <strong>Idempotency Engine:</strong> All incoming webhooks are validated with an HMAC key, salted with timestamp nonces, and deduplicated against a 7-day memory store to prevent duplicate ticket minting.
                   </p>
                   <p>
-                    • <strong>Circuit Breakers:</strong> If an upstream API returns consecutive 5xx errors or exceeds 2500ms latency, the breaker trips to OPEN, isolating failures and protecting checkout availability across Stripe, M-Pesa, and SendGrid adapters.
+                    • <strong>Circuit Breakers:</strong> If an upstream API returns consecutive 5xx errors or exceeds 2500ms latency, the breaker trips to OPEN, isolating failures and protecting checkout availability across Stripe and SendGrid adapters.
                   </p>
                 </div>
               )}
@@ -1845,7 +1826,6 @@ export const IntegrationArchitectureView: React.FC<IntegrationArchitectureViewPr
                       }`}
                     >
                       <option value="stripe">Stripe Connect &amp; Checkout Adapter</option>
-                      <option value="mpesa_daraja">M-Pesa Daraja 2.0 Adapter</option>
                       <option value="sendgrid">SendGrid Email Adapter</option>
                       <option value="twilio">Twilio SMS Adapter</option>
                       <option value="whatsapp">WhatsApp Business Platform</option>

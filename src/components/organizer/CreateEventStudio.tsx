@@ -185,7 +185,6 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
   const initialOrganizerProfile = existingOrganizers.find(o => o.id === selectedOrganizerId) || existingOrganizers[0];
   const [selectedRails, setSelectedRails] = useState<string[]>([
     'Credit / Debit Card (Stripe 3DS)',
-    'M-Pesa Mobile Money',
   ]);
   const [payoutBank, setPayoutBank] = useState(initialOrganizerProfile?.bankDetails?.bankName || '');
   const [payoutAccountNumber, setPayoutAccountNumber] = useState(initialOrganizerProfile?.bankDetails?.accountNumber || '');
@@ -2372,7 +2371,6 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {[
                     'Credit / Debit Card (Stripe 3DS)',
-                    'M-Pesa Mobile Money',
                   ].map(rail => {
                     const isSelected = selectedRails.includes(rail);
                     return (

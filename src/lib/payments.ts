@@ -2,33 +2,66 @@ import { getAdminSessionToken, isSafeHttpsUrl } from './security';
 import { supabaseGetSession } from './supabase';
 import type { EftBankDirectoryEntry } from './eftSettlement';
 
-export type LivePaymentGatewayProvider = 'stripe_card' | 'mpesa';
+export type LivePaymentGatewayProvider = 'stripe_card';
+
+export type StripeKeyHealthStatus = 'live' | 'test' | 'expired' | 'invalid' | 'missing';
 
 export interface PaymentGatewayStatus {
   providers: Record<LivePaymentGatewayProvider, boolean>;
   webhooks: Record<LivePaymentGatewayProvider, boolean>;
   payouts: {
     stripe: boolean;
-    mpesa: boolean;
-    wise?: boolean;
     eftEnabled?: boolean;
     enabled: boolean;
   };
   eft?: {
-    wiseConfigured: boolean;
     stripeConfigured: boolean;
-    mpesaB2cConfigured: boolean;
+    stripeKeyConfigured?: boolean;
+    stripeKeyStatus?: StripeKeyHealthStatus;
+    stripeError?: string;
     webhookConfigured: boolean;
     settlementBusinessDays: number;
     autoSweepActive: boolean;
   };
   hasLiveProvider: boolean;
+  stripeKeyConfigured?: boolean;
+  stripeKeyStatus?: StripeKeyHealthStatus;
+  stripeKeyMode?: 'live' | 'test' | 'restricted' | 'missing';
+  stripeError?: string;
+}
+
+export interface PlatformIntegrationsStatus {
+  stripe: {
+    configured: boolean;
+    active: boolean;
+    status: StripeKeyHealthStatus;
+    mode: 'live' | 'test' | 'restricted' | 'missing';
+    webhookConfigured: boolean;
+    error?: string;
+  };
+  eft: {
+    configured: boolean;
+    webhookConfigured: boolean;
+    autoSweepActive: boolean;
+    settlementBusinessDays: number;
+  };
+  supabase: {
+    configured: boolean;
+    serviceRoleConfigured: boolean;
+  };
+  gemini: { configured: boolean };
+  openai: { configured: boolean; webhookConfigured: boolean };
+  quicket: { configured: boolean; userTokenConfigured: boolean; ready: boolean };
+  mailerlite: { configured: boolean };
+  zernio: { configured: boolean; accountIdConfigured: boolean; webhookConfigured: boolean };
+  alchemy: { configured: boolean; gasPolicyConfigured: boolean; webhookConfigured: boolean };
+  googleMaps: { configured: boolean };
 }
 
 export interface InitializeGatewayPaymentResult {
   initialized: boolean;
   provider?: LivePaymentGatewayProvider;
-  mode?: 'redirect' | 'stk_push';
+  mode?: 'redirect';
   orderReference?: string;
   gatewayReference?: string;
   authorizationUrl?: string;
@@ -54,8 +87,8 @@ export interface DisburseOrganizerPayoutResult {
   disbursed: boolean;
   queued?: boolean;
   code?: string;
-  provider?: 'wise' | 'stripe' | 'mpesa';
-  payoutRail?: 'eft' | 'stripe_connect' | 'mpesa_b2c';
+  provider?: 'stripe';
+  payoutRail?: 'eft' | 'stripe_connect';
   transferReference?: string;
   status?: string;
   requiredEnvVars?: string[];
@@ -79,9 +112,10 @@ export interface EftSettlementStatusResponse {
   serverTimeUtc: string;
   settlementBusinessDays: number;
   eft: {
-    wiseConfigured: boolean;
     stripeConfigured: boolean;
-    mpesaB2cConfigured: boolean;
+    stripeKeyConfigured?: boolean;
+    stripeKeyStatus?: StripeKeyHealthStatus;
+    stripeError?: string;
     webhookConfigured: boolean;
     autoSweepActive: boolean;
   };
@@ -137,6 +171,19 @@ export async function fetchPaymentGatewayStatus(): Promise<PaymentGatewayStatus 
     });
     if (!res.ok) return null;
     return (await res.json()) as PaymentGatewayStatus;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchIntegrationsStatus(): Promise<PlatformIntegrationsStatus | null> {
+  try {
+    const res = await fetch('/api/integrations/status', {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as PlatformIntegrationsStatus;
   } catch {
     return null;
   }

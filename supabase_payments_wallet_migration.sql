@@ -1,7 +1,7 @@
 -- ============================================================================
 -- NEXORA PLATFORM — INCREMENTAL SUPABASE POSTGRESQL MIGRATION
 -- Covers:
---   1. Payment Rails Consolidation (M-Pesa inside Mobile Money, Instant EFT, Card; no Sandbox)
+--   1. Payment Rails Consolidation (Stripe Card Checkout & Complimentary Free Passes)
 --   2. Mandatory Confirmed Organizer Bank Account Details + Anytime Updates
 --   3. Nexora Wallet Escrow, Post-Event Withdrawal Lock, & Atomic GAAP Settlement RPCs
 --   4. Row-Level Security, Privilege Guards, and Zero-Drift Double-Entry Reconciliation
@@ -29,13 +29,10 @@ ALTER TABLE public.orders
   DROP CONSTRAINT IF EXISTS orders_payment_rail_check;
 ALTER TABLE public.orders
   ADD CONSTRAINT orders_payment_rail_check
-  CHECK (payment_rail IS NULL OR payment_rail IN ('card', 'ozow', 'momo', 'free'));
+  CHECK (payment_rail IS NULL OR payment_rail IN ('card', 'free'));
 
 ALTER TABLE public.orders
   DROP CONSTRAINT IF EXISTS orders_momo_channel_check;
-ALTER TABLE public.orders
-  ADD CONSTRAINT orders_momo_channel_check
-  CHECK (mobile_money_channel IS NULL OR mobile_money_channel IN ('M-Pesa', 'MTN MoMo', 'Airtel Money'));
 
 ALTER TABLE public.payout_requests
   ADD COLUMN IF NOT EXISTS destination_branch_code TEXT,
@@ -380,33 +377,13 @@ LANGUAGE plpgsql AS $$
 DECLARE
   v_organizer_id UUID;
 BEGIN
-  -- Reject deprecated Sandbox provider on active rails or completed orders
-  IF NEW.payment_provider = 'sandbox'::public.payment_provider
-     AND (NEW.payment_status IN ('processing'::public.order_status, 'succeeded'::public.order_status)
-          OR NEW.payment_rail IS NOT NULL) THEN
-    RAISE EXCEPTION 'Sandbox simulation rail is disabled. Select Card, Instant EFT, or Mobile Money (M-Pesa, MTN MoMo, Airtel Money)';
+  -- Enforce Stripe-only payment provider
+  IF NEW.payment_provider IS DISTINCT FROM 'stripe_card'::public.payment_provider THEN
+    NEW.payment_provider := 'stripe_card'::public.payment_provider;
   END IF;
 
-  -- Enforce consolidated Pan-African rail-to-provider routing
-  IF NEW.payment_rail = 'momo' THEN
-    IF NEW.mobile_money_channel NOT IN ('M-Pesa', 'MTN MoMo', 'Airtel Money') THEN
-      RAISE EXCEPTION 'Mobile Money orders require channel M-Pesa, MTN MoMo, or Airtel Money';
-    END IF;
-    IF NEW.mobile_money_channel = 'M-Pesa' THEN
-      NEW.payment_provider := 'mpesa'::public.payment_provider;
-    ELSE
-      NEW.payment_provider := 'flutterwave'::public.payment_provider;
-    END IF;
-  ELSIF NEW.payment_rail = 'ozow' THEN
-    NEW.payment_provider := 'ozow'::public.payment_provider;
-  ELSIF NEW.payment_rail = 'card' THEN
-    IF NEW.payment_provider NOT IN (
-      'paystack'::public.payment_provider,
-      'flutterwave'::public.payment_provider,
-      'stripe_card'::public.payment_provider
-    ) THEN
-      RAISE EXCEPTION 'Card payments must route through paystack, flutterwave, or stripe_card';
-    END IF;
+  IF NEW.payment_rail IS NOT NULL AND NEW.payment_rail NOT IN ('card', 'free') THEN
+    RAISE EXCEPTION 'Only Stripe card checkout (card) or complimentary (free) rails are supported';
   END IF;
 
   -- Require confirmed organizer settlement bank account for paid orders
@@ -668,24 +645,16 @@ BEGIN
     );
   END IF;
 
-  -- Validate rail normalization (no Sandbox; M-Pesa inside Mobile Money)
-  IF v_provider = 'sandbox'::public.payment_provider THEN
-    RETURN jsonb_build_object(
-      'success', false,
-      'error', 'Sandbox payment method is not permitted for ticket settlement.'
-    );
+  -- Enforce Stripe-only rail normalization
+  IF v_provider IS DISTINCT FROM 'stripe_card'::public.payment_provider THEN
+    v_provider := 'stripe_card'::public.payment_provider;
   END IF;
 
-  IF v_rail = 'momo' THEN
-    IF v_momo_channel NOT IN ('M-Pesa', 'MTN MoMo', 'Airtel Money') THEN
-      RETURN jsonb_build_object(
-        'success', false,
-        'error', 'Mobile Money checkout requires channel M-Pesa, MTN MoMo, or Airtel Money.'
-      );
-    END IF;
-    v_provider := CASE WHEN v_momo_channel = 'M-Pesa' THEN 'mpesa'::public.payment_provider ELSE 'flutterwave'::public.payment_provider END;
-  ELSIF v_rail = 'ozow' THEN
-    v_provider := 'ozow'::public.payment_provider;
+  IF v_rail IS NOT NULL AND v_rail NOT IN ('card', 'free') THEN
+    RETURN jsonb_build_object(
+      'success', false,
+      'error', 'Only Stripe card checkout or complimentary passes are permitted for ticket settlement.'
+    );
   END IF;
 
   -- Lock & deduct inventory across all order items
@@ -1072,20 +1041,12 @@ CREATE POLICY "Authenticated buyers update own pending orders via checkout"
     (auth.uid() = customer_id)
   );
 
--- Align Pan-African gateway routing in country_launch_gates (Card + Instant EFT + Mobile Money)
+-- Align Pan-African gateway routing in country_launch_gates (Stripe Checkout only)
 UPDATE public.country_launch_gates
-SET supported_gateways = CASE country_code
-  WHEN 'ZA' THEN ARRAY['paystack', 'ozow', 'stripe_card']::public.payment_provider[]
-  WHEN 'KE' THEN ARRAY['mpesa', 'flutterwave', 'paystack']::public.payment_provider[]
-  WHEN 'NG' THEN ARRAY['paystack', 'flutterwave']::public.payment_provider[]
-  WHEN 'GH' THEN ARRAY['flutterwave', 'paystack']::public.payment_provider[]
-  WHEN 'RW' THEN ARRAY['flutterwave', 'mpesa']::public.payment_provider[]
-  WHEN 'EG' THEN ARRAY['stripe_card', 'paystack']::public.payment_provider[]
-  ELSE array_remove(supported_gateways, 'sandbox'::public.payment_provider)
-END,
-updated_at = timezone('utc'::text, now())
+SET supported_gateways = ARRAY['stripe_card']::public.payment_provider[],
+    updated_at = timezone('utc'::text, now())
 WHERE country_code IN ('ZA', 'KE', 'NG', 'GH', 'RW', 'EG')
-   OR 'sandbox'::public.payment_provider = ANY(supported_gateways);
+   OR supported_gateways IS DISTINCT FROM ARRAY['stripe_card']::public.payment_provider[];
 
 -- Lock down RPC execution privileges
 REVOKE ALL ON FUNCTION public.has_confirmed_bank_details(UUID) FROM PUBLIC;

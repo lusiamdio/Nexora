@@ -5,7 +5,6 @@ import {
   ShieldCheck,
   Clock,
   CreditCard,
-  Smartphone,
   CheckCircle2,
   AlertTriangle,
   Download,
@@ -45,7 +44,7 @@ interface CheckoutPageProps {
   theme?: 'light' | 'dark';
 }
 
-type PaymentRailId = 'card' | 'momo';
+type PaymentRailId = 'card';
 
 interface SettlementStage {
   id: string;
@@ -101,14 +100,11 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
   const [applyCredits, setApplyCredits] = useState(false);
   const [customCreditsTokens, setCustomCreditsTokens] = useState<string>('');
 
-  // Region-smart payment rail default (M-Pesa for KES, Stripe Card elsewhere)
-  const isMpesaDefaultCurrency = event.currency === 'KES';
-  const defaultRail: PaymentRailId = isMpesaDefaultCurrency ? 'momo' : 'card';
-  const [selectedRail, setSelectedRail] = useState<PaymentRailId>(defaultRail);
+  // Primary payment rail: Stripe
+  const [selectedRail, setSelectedRail] = useState<PaymentRailId>('card');
 
   // Payment rail inputs
   const [cardHolder, setCardHolder] = useState(currentUser?.name || '');
-  const [momoPhone, setMomoPhone] = useState(currentUser?.phone || '');
 
   // Errors & feedback
   const [formError, setFormError] = useState<string | null>(null);
@@ -120,7 +116,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     order: Order;
     provider: LivePaymentGatewayProvider;
     methodLabel: string;
-    mode: 'redirect' | 'stk_push';
+    mode: 'redirect';
     authorizationUrl?: string;
     gatewayReference?: string;
     customerMessage?: string;
@@ -212,43 +208,29 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     [event, total, creditsRedeemedMinor]
   );
 
-  // Ordered payment rails: Stripe 3DS Card and M-Pesa Mobile Money only
+  // Ordered payment rail: Stripe 3DS Card only
   const orderedRails = useMemo(() => {
     const base: Array<{
       id: PaymentRailId;
       title: string;
       subtitle: string;
       badge?: string;
-      icon: 'card' | 'phone';
+      icon: 'card';
     }> = [
       {
         id: 'card',
         title: 'Debit or Credit Card (Stripe)',
         subtitle: 'Visa, Mastercard & Global Cards · Processed via Stripe 3DS',
-        badge: !isMpesaDefaultCurrency ? 'Recommended' : undefined,
+        badge: 'Primary',
         icon: 'card',
-      },
-      {
-        id: 'momo',
-        title: 'M-Pesa Mobile Money',
-        subtitle: 'Instant STK Push prompt directly to your Safaricom M-Pesa handset',
-        badge: isMpesaDefaultCurrency ? 'Recommended' : undefined,
-        icon: 'phone',
       },
     ];
 
-    if (isMpesaDefaultCurrency) {
-      return [base[1], base[0]];
-    }
     return base;
-  }, [isMpesaDefaultCurrency]);
+  }, []);
 
   const settlementStages: SettlementStage[] = useMemo(() => {
-    const railName = isFreeOrder
-      ? 'Complimentary Allocation'
-      : selectedRail === 'card'
-        ? cardProcessorLabel
-        : 'M-Pesa';
+    const railName = isFreeOrder ? 'Complimentary Allocation' : cardProcessorLabel;
 
     return [
       {
@@ -272,7 +254,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
         detail: `Signing unique gate tokens for ${email.trim()}`,
       },
     ];
-  }, [isFreeOrder, selectedRail, cardProcessorLabel, totalTickets, email]);
+  }, [isFreeOrder, cardProcessorLabel, totalTickets, email]);
 
   const handleCopy = (key: string, value: string) => {
     navigator.clipboard?.writeText(value);
@@ -344,7 +326,6 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
     }
     setFormError(null);
     if (!cardHolder.trim()) setCardHolder(name.trim());
-    if (!momoPhone.trim() && phone.trim()) setMomoPhone(phone.trim());
     setStep(2);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -377,29 +358,13 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       };
     }
 
-    if (selectedRail === 'card') {
-      if (!cardHolder.trim() || cardHolder.trim().length < 2) {
-        return { error: 'Enter the cardholder name for billing verification.', provider: 'stripe_card', methodLabel: '' };
-      }
-      return {
-        error: null,
-        provider: 'stripe_card',
-        methodLabel: `Bank Card (${cardProcessorLabel})`,
-      };
-    }
-
-    const cleaned = momoPhone.replace(/[^\d+]/g, '');
-    if (cleaned.replace(/\D/g, '').length < 9) {
-      return {
-        error: 'Enter a valid M-Pesa mobile number (e.g. +254 712 345 678).',
-        provider: 'mpesa',
-        methodLabel: '',
-      };
+    if (!cardHolder.trim() || cardHolder.trim().length < 2) {
+      return { error: 'Enter the cardholder name for billing verification.', provider: 'stripe_card', methodLabel: '' };
     }
     return {
       error: null,
-      provider: 'mpesa',
-      methodLabel: `M-Pesa · ${momoPhone.trim()}`,
+      provider: 'stripe_card',
+      methodLabel: `Bank Card (${cardProcessorLabel})`,
     };
   };
 
@@ -546,7 +511,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
         eventId: event.id,
         customerName: name.trim(),
         customerEmail: email.trim(),
-        customerPhone: (phone || momoPhone).trim(),
+        customerPhone: phone.trim(),
         items: selectedItems,
         promoCode: appliedPromo?.code,
         creditsToRedeemTokens: requestedCreditsTokens,
@@ -573,7 +538,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
         orderId: orderRes.order.id,
         email: orderRes.order.customerEmail,
         customerName: orderRes.order.customerName,
-        phone: (momoPhone || phone).trim(),
+        phone: phone.trim(),
         eventTitle: event.title,
         amountMinor: orderRes.order.totalMinor,
         currency: orderRes.order.currency,
@@ -724,11 +689,18 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
 
   const activeGatewayKeyConfigured = useMemo(() => {
     if (!gatewayStatus) return null;
-    if (selectedRail === 'card') {
-      return gatewayStatus.providers.stripe_card;
+    return gatewayStatus.providers.stripe_card;
+  }, [gatewayStatus]);
+
+  const gatewayStatusLabel = useMemo(() => {
+    if (!gatewayStatus) return null;
+    if (gatewayStatus.providers.stripe_card) {
+      return gatewayStatus.stripeKeyStatus === 'test' ? 'Stripe Test Mode Ready' : 'Live Gateway Ready';
     }
-    return gatewayStatus.providers.mpesa;
-  }, [gatewayStatus, selectedRail]);
+    if (gatewayStatus.stripeKeyStatus === 'expired') return 'Secret Key Expired';
+    if (gatewayStatus.stripeKeyConfigured) return 'Secret Key Invalid';
+    return 'Secret Key Pending';
+  }, [gatewayStatus]);
 
   return (
     <div
@@ -937,7 +909,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                               htmlFor="checkout-phone"
                               className={`block text-xs font-mono font-bold mb-1.5 ${mutedText}`}
                             >
-                              Mobile Number (SMS & Mobile Money)
+                              Mobile Number (SMS & Gate Entry)
                             </label>
                             <input
                               id="checkout-phone"
@@ -1136,7 +1108,6 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                                       <div className="flex flex-wrap items-center justify-between gap-2">
                                         <span className="font-bold text-sm inline-flex items-center gap-2">
                                           {rail.icon === 'card' && <CreditCard className="w-4 h-4 text-amber-500" />}
-                                          {rail.icon === 'phone' && <Smartphone className="w-4 h-4 text-emerald-500" />}
                                           <span>{rail.title}</span>
                                         </span>
                                         {rail.badge && (
@@ -1175,57 +1146,27 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                                         <div className={`p-3.5 rounded-xl text-xs space-y-1 ${surfaceInner}`}>
                                           <div className="flex items-center justify-between gap-2">
                                             <span className="font-bold">PCI-DSS Hosted {cardProcessorLabel}</span>
-                                            {activeGatewayKeyConfigured !== null && (
+                                            {activeGatewayKeyConfigured !== null && gatewayStatusLabel && (
                                               <span
                                                 className={`text-[10px] font-mono font-bold uppercase ${
-                                                  activeGatewayKeyConfigured ? 'text-emerald-500' : 'text-amber-500'
+                                                  activeGatewayKeyConfigured
+                                                    ? 'text-emerald-500'
+                                                    : gatewayStatus?.stripeKeyStatus === 'expired'
+                                                      ? 'text-red-500'
+                                                      : 'text-amber-500'
                                                 }`}
                                               >
-                                                {activeGatewayKeyConfigured ? 'Live Gateway Ready' : 'Secret Key Pending'}
+                                                {gatewayStatusLabel}
                                               </span>
                                             )}
                                           </div>
+                                          {gatewayStatus?.stripeError && !activeGatewayKeyConfigured && (
+                                            <p className="text-[11px] font-mono text-amber-500">
+                                              {gatewayStatus.stripeError}
+                                            </p>
+                                          )}
                                           <p className={`text-[11px] font-mono ${mutedText}`}>
                                             You will complete 3D-Secure card entry directly on Stripe&apos;s hosted checkout. Card numbers never touch Nexora servers.
-                                          </p>
-                                        </div>
-                                      </div>
-                                    </div>
-                                  )}
-
-                                  {isSelected && rail.id === 'momo' && (
-                                    <div className="px-4 pb-5 pt-1 space-y-3">
-                                      <div className={hairlineDivider} />
-                                      <div className="pt-2 space-y-3">
-                                        <div className="flex items-center justify-between gap-2">
-                                          <span className="text-xs font-bold text-emerald-500">M-Pesa Express STK Push</span>
-                                          {activeGatewayKeyConfigured !== null && (
-                                            <span
-                                              className={`text-[10px] font-mono font-bold uppercase ${
-                                                activeGatewayKeyConfigured ? 'text-emerald-500' : 'text-amber-500'
-                                              }`}
-                                            >
-                                              {activeGatewayKeyConfigured ? 'Live Gateway Ready' : 'Secret Key Pending'}
-                                            </span>
-                                          )}
-                                        </div>
-                                        <div>
-                                          <label
-                                            htmlFor="momo-phone"
-                                            className={`block text-[11px] font-mono font-bold mb-1 ${mutedText}`}
-                                          >
-                                            M-Pesa Mobile Number
-                                          </label>
-                                          <input
-                                            id="momo-phone"
-                                            type="tel"
-                                            value={momoPhone}
-                                            onChange={e => setMomoPhone(e.target.value)}
-                                            placeholder="+254 712 345 678"
-                                            className={`w-full max-w-sm min-h-10 px-3.5 py-2.5 rounded-xl text-sm font-mono tabular-nums focus:outline-none ${inputSurface}`}
-                                          />
-                                          <p className={`text-[11px] font-mono mt-2 ${mutedText}`}>
-                                            Approve the M-Pesa STK Push prompt on your handset to authorize {formatCurrency(total, event.currency)}.
                                           </p>
                                         </div>
                                       </div>
@@ -1534,15 +1475,10 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
                   <div className={`p-5 rounded-2xl space-y-4 ${surfaceInner}`}>
                     <div className="space-y-1">
                       <p className="text-xs font-mono uppercase tracking-wider text-amber-500 font-bold">
-                        {pendingGatewayTx.mode === 'stk_push'
-                          ? 'M-Pesa STK Push Sent'
-                          : 'Complete Authorization in Gateway'}
+                        Complete Authorization in Stripe
                       </p>
                       <p className={`text-xs ${mutedText}`}>
-                        {pendingGatewayTx.mode === 'stk_push'
-                          ? pendingGatewayTx.customerMessage ||
-                            'Check your mobile phone and enter your M-Pesa PIN to authorize payment.'
-                          : `Order ${pendingGatewayTx.order.orderReference} has been initialized with ${pendingGatewayTx.provider.toUpperCase()}. Complete payment below, then verification will issue your QR passes.`}
+                        {`Order ${pendingGatewayTx.order.orderReference} has been initialized with Stripe. Complete payment below, then verification will issue your QR passes.`}
                       </p>
                     </div>
 

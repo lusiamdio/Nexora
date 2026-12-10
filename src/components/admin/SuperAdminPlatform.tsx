@@ -1770,7 +1770,7 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
                       </span>
                     </div>
                     <p className="text-xs font-mono opacity-60 mt-0.5">
-                      Autonomous synthesis of cross-market liquidity, Stripe / M-Pesa settlement uptime, and risk velocity
+                      Autonomous synthesis of cross-market liquidity, Stripe settlement uptime, and risk velocity
                     </p>
                   </div>
                 </div>
@@ -1933,11 +1933,11 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
 
                   <div className={`p-3 rounded-xl border ${isDark ? 'bg-black/40 border-white/5' : 'bg-neutral-50 border-black/5'}`}>
                     <div className="flex items-center justify-between text-xs font-mono">
-                      <span className="font-bold">M-Pesa Daraja 2.0 (KE)</span>
+                      <span className="font-bold">Stripe Connect EFT</span>
                       <span className="w-2 h-2 rounded-full bg-emerald-400" />
                     </div>
-                    <div className="text-xs font-mono opacity-60 mt-1">STK Push Receiver Standby</div>
-                    <div className="text-[10px] text-emerald-400 font-mono mt-0.5">Safaricom B2C Bridge Ready</div>
+                    <div className="text-xs font-mono opacity-60 mt-1">T+4 Business-Day Bank Sweep</div>
+                    <div className="text-[10px] text-emerald-400 font-mono mt-0.5">External Account Payouts Ready</div>
                   </div>
 
                   <div className={`p-3 rounded-xl border ${isDark ? 'bg-black/40 border-white/5' : 'bg-neutral-50 border-black/5'}`}>
@@ -2985,7 +2985,7 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
                       {(aiRiskReports[activeUser.id]?.fraudSignals || [
                         activeUser.status === 'suspended' ? 'Chargeback dispute filed with issuing bank' : 'Consistent African mobile signature',
                         activeUser.twoFactorEnabled ? 'Cryptographic 2FA verified' : 'Single factor credential login',
-                        `${store.getUserOrders(activeUser.id).length} order(s) processed through Stripe / M-Pesa`
+                        `${store.getUserOrders(activeUser.id).length} order(s) processed through Stripe`
                       ]).map((sig: string, idx: number) => (
                         <li key={idx}>{sig}</li>
                       ))}
@@ -3051,7 +3051,7 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
                     User Orders & Checkout History ({store.getUserOrders(activeUser.id).length})
                   </h3>
                   <span className="text-xs font-mono opacity-50">
-                    Direct integration with Stripe &amp; M-Pesa
+                    Direct integration with Stripe Checkout
                   </span>
                 </div>
 
@@ -4215,7 +4215,7 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
                 const country = SUPPORTED_COUNTRIES[gate.countryCode];
                 const checks = [
                   { key: 'legalEntityApproved' as const, label: 'Local Corporate Entity & Tax Registration' },
-                  { key: 'paymentProviderLive' as const, label: 'Primary Payment Rail (Stripe / M-Pesa)' },
+                  { key: 'paymentProviderLive' as const, label: 'Primary Payment Rail (Stripe Checkout)' },
                   { key: 'settlementCurrencyConfirmed' as const, label: 'B2C Bank Payout Rail Live & Reconciled' },
                   { key: 'compliantFundsFlowModel' as const, label: 'Post-Event Escrow & Reserve Model Verified' },
                   { key: 'refundProceduresDocumented' as const, label: 'Consumer Protection & Refund Policy Localized' },
@@ -4668,7 +4668,7 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
                 )}
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 font-mono text-xs">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 font-mono text-xs">
                 <div className="p-3.5 rounded-xl bg-black/40 border border-white/5 space-y-1.5">
                   <div className="flex items-center justify-between">
                     <span className="font-bold text-white">Stripe Adapter</span>
@@ -4680,19 +4680,10 @@ export const SuperAdminPlatform: React.FC<SuperAdminPlatformProps> = ({
 
                 <div className="p-3.5 rounded-xl bg-black/40 border border-white/5 space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <span className="font-bold text-white">M-Pesa Daraja Adapter</span>
-                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">/api/webhooks/mpesa</span>
-                  </div>
-                  <div className="text-[11px] opacity-70">STK Push &amp; B2C Callback Receiver</div>
-                  <div className="text-[10px] opacity-40">Verified against active CheckoutRequestID sessions</div>
-                </div>
-
-                <div className="p-3.5 rounded-xl bg-black/40 border border-white/5 space-y-1.5">
-                  <div className="flex items-center justify-between">
                     <span className="font-bold text-white">EFT Bank Clearing Adapter</span>
                     <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">/api/webhooks/eft</span>
                   </div>
-                  <div className="text-[11px] opacity-70">T+4 Business-Day Wise / Stripe EFT Webhook</div>
+                  <div className="text-[11px] opacity-70">T+4 Business-Day Stripe Connect EFT Webhook</div>
                   <div className="text-[10px] opacity-40">Requires EFT_WEBHOOK_SECRET in Settings &gt; Secrets</div>
                 </div>
               </div>

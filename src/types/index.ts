@@ -117,7 +117,7 @@ export interface Order {
   currency: string;
   paymentStatus: 'created' | 'pending' | 'processing' | 'succeeded' | 'failed' | 'refunded';
   paymentMethod: string;
-  paymentProvider: 'stripe_card' | 'mpesa' | 'nexora_credits' | 'sandbox';
+  paymentProvider: 'stripe_card' | 'nexora_credits' | 'sandbox';
   transactionReference: string;
   promoCodeApplied?: string;
   creditsRedeemedTokens?: number;
@@ -343,7 +343,7 @@ export interface PayoutRequest {
   requestedAt: string;
   processedAt?: string;
   destinationAccount: string;
-  payoutRail?: 'eft' | 'stripe_connect' | 'mpesa_b2c';
+  payoutRail?: 'eft' | 'stripe_connect';
   eftProvider?: string;
   transactionReference?: string;
   settlementUnlockAt?: string;
@@ -356,7 +356,7 @@ export interface CountryConfig {
   currencySymbol: string;
   flag: string;
   enabled: boolean;
-  supportedGateways: Array<'stripe_card' | 'mpesa'>;
+  supportedGateways: Array<'stripe_card'>;
   defaultCommissionRate: number;
 }
 
@@ -379,7 +379,7 @@ export interface CountryLaunchGate {
 
 export interface WebhookLog {
   id: string;
-  provider: 'stripe_card' | 'mpesa';
+  provider: 'stripe_card';
   eventId: string;
   eventSignature: string;
   status: 'verified' | 'signature_mismatch' | 'replayed_duplicate' | 'processed';

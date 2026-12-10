@@ -702,7 +702,7 @@ test('security headers, prototype pollution filtering, and partitioned cookie co
   assert.ok(ticketEmailJson.providersConfigured);
 });
 
-test('payment gateway endpoints support only Stripe & M-Pesa and enforce validation, HMAC signatures, and payout auth', async (t) => {
+test('payment gateway endpoints support only Stripe and enforce validation, HMAC signatures, and payout auth', async (t) => {
   const crypto = await import('node:crypto');
   const socket = createServer();
   await new Promise(resolve => socket.listen(0, '127.0.0.1', resolve));
@@ -721,14 +721,6 @@ test('payment gateway endpoints support only Stripe & M-Pesa and enforce validat
     EFT_WEBHOOK_SECRET: mockEftWebhookSecret,
   };
   delete childEnv.STRIPE_SECRET_KEY;
-  delete childEnv.WISE_API_TOKEN;
-  delete childEnv.WISE_PROFILE_ID;
-  delete childEnv.MPESA_CONSUMER_KEY;
-  delete childEnv.MPESA_CONSUMER_SECRET;
-  delete childEnv.MPESA_SHORTCODE;
-  delete childEnv.MPESA_PASSKEY;
-  delete childEnv.MPESA_B2C_INITIATOR_NAME;
-  delete childEnv.MPESA_B2C_SECURITY_CREDENTIAL;
 
   const child = spawn(process.execPath, ['server.ts'], {
     env: childEnv,
@@ -756,20 +748,29 @@ test('payment gateway endpoints support only Stripe & M-Pesa and enforce validat
       body: JSON.stringify(payload),
     });
 
-  // 1. Gateway status accurately reflects Stripe & M-Pesa capabilities without leaking secrets
+  // 1. Gateway status accurately reflects Stripe capabilities without leaking secrets
   const statusRes = await fetch(`${base}/api/payments/status`);
   assert.equal(statusRes.status, 200);
   assert.equal(statusRes.headers.get('cache-control'), 'no-store');
   const statusJson = await statusRes.json();
-  assert.deepEqual(Object.keys(statusJson.providers).sort(), ['mpesa', 'stripe_card']);
+  assert.deepEqual(Object.keys(statusJson.providers).sort(), ['stripe_card']);
   assert.equal(statusJson.providers.stripe_card, false);
-  assert.equal(statusJson.providers.mpesa, false);
   assert.equal(statusJson.webhooks.stripe_card, true);
-  assert.equal(statusJson.webhooks.mpesa, false);
   assert.equal(statusJson.payouts.enabled, false);
+  assert.equal(statusJson.stripeKeyConfigured, false);
+  assert.equal(statusJson.stripeKeyStatus, 'missing');
 
-  // 2. Removed legacy gateways are rejected with 400 and validation + SSRF checks apply to Stripe & M-Pesa
-  for (const legacyProvider of ['paystack', 'flutterwave', 'ozow', 'paypal', 'invalid']) {
+  const intStatusRes = await fetch(`${base}/api/integrations/status`);
+  assert.equal(intStatusRes.status, 200);
+  assert.equal(intStatusRes.headers.get('cache-control'), 'no-store');
+  const intStatusJson = await intStatusRes.json();
+  assert.equal(intStatusJson.stripe.active, false);
+  assert.equal(intStatusJson.stripe.status, 'missing');
+  assert.equal(intStatusJson.stripe.webhookConfigured, true);
+  assert.equal(typeof intStatusJson.supabase.configured, 'boolean');
+
+  // 2. Removed legacy gateways (including mpesa) are rejected with 400 and validation + SSRF checks apply to Stripe
+  for (const legacyProvider of ['mpesa', 'paystack', 'flutterwave', 'ozow', 'paypal', 'invalid']) {
     assert.equal((await post('/api/payments/initialize', {}, { provider: legacyProvider })).status, 400);
   }
 
@@ -809,19 +810,8 @@ test('payment gateway endpoints support only Stripe & M-Pesa and enforce validat
   assert.equal(stripeUnconfiguredRes.status, 503);
   assert.equal((await stripeUnconfiguredRes.json()).code, 'PSP_NOT_CONFIGURED');
 
-  const mpesaUnconfiguredRes = await post('/api/payments/initialize', {}, {
-    provider: 'mpesa',
-    orderReference: 'NX-999999-AD',
-    email: 'fan@nexora.events',
-    amountMinor: 150000,
-    currency: 'KES',
-    phone: '+254712345678',
-  });
-  assert.equal(mpesaUnconfiguredRes.status, 503);
-  assert.equal((await mpesaUnconfiguredRes.json()).code, 'PSP_NOT_CONFIGURED');
-
-  // 3. Removed legacy webhook routes are unavailable (404)
-  for (const legacyWebhook of ['/api/webhooks/paystack', '/api/webhooks/flutterwave', '/api/webhooks/ozow']) {
+  // 3. Removed legacy webhook routes (including mpesa) are unavailable (404)
+  for (const legacyWebhook of ['/api/webhooks/mpesa', '/api/webhooks/paystack', '/api/webhooks/flutterwave', '/api/webhooks/ozow']) {
     assert.equal((await post(legacyWebhook, {}, { event: 'charge.success' })).status, 404);
   }
 
@@ -875,14 +865,7 @@ test('payment gateway endpoints support only Stripe & M-Pesa and enforce validat
   assert.equal(stripeDup.status, 200);
   assert.equal((await stripeDup.json()).duplicate, true);
 
-  // 5. M-Pesa callback payload validation and unknown CheckoutRequestID guard
-  assert.equal((await post('/api/webhooks/mpesa', {}, { Body: {} })).status, 400);
-  assert.equal(
-    (await post('/api/webhooks/mpesa', {}, { Body: { stkCallback: { CheckoutRequestID: 'ws_CO_unknown', ResultCode: 0 } } })).status,
-    403
-  );
-
-  // 6. Organizer payout disbursement requires authentication, validates fields, and fails closed without Stripe/M-Pesa B2C secrets
+  // 5. Organizer payout disbursement requires authentication, validates fields, and fails closed without STRIPE_SECRET_KEY
   assert.equal(
     (
       await post('/api/payouts/disburse', {}, {
@@ -1053,7 +1036,7 @@ test('payment gateway endpoints support only Stripe & M-Pesa and enforce validat
   // EFT Webhook HMAC-SHA256 verification & replay detection
   const eftWebhookBody = JSON.stringify({
     deliveryId: 'eft_evt_001',
-    transferReference: 'wise_tr_12345',
+    transferReference: 'eft_stripe_tr_12345',
     event_type: 'transfers#state-change',
     status: 'outgoing_payment_sent',
   });

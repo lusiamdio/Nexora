@@ -8,7 +8,7 @@ export const SUPPORTED_COUNTRIES: Record<string, CountryConfig> = {
     currencySymbol: 'R',
     flag: 'ZA',
     enabled: true,
-    supportedGateways: ['stripe_card', 'mpesa'],
+    supportedGateways: ['stripe_card'],
     defaultCommissionRate: 0.05, // 5%
   },
   KE: {
@@ -18,7 +18,7 @@ export const SUPPORTED_COUNTRIES: Record<string, CountryConfig> = {
     currencySymbol: 'KSh',
     flag: 'KE',
     enabled: true,
-    supportedGateways: ['mpesa', 'stripe_card'],
+    supportedGateways: ['stripe_card'],
     defaultCommissionRate: 0.05,
   },
   NG: {
@@ -28,7 +28,7 @@ export const SUPPORTED_COUNTRIES: Record<string, CountryConfig> = {
     currencySymbol: '₦',
     flag: 'NG',
     enabled: true,
-    supportedGateways: ['stripe_card', 'mpesa'],
+    supportedGateways: ['stripe_card'],
     defaultCommissionRate: 0.05,
   },
   GH: {
@@ -38,7 +38,7 @@ export const SUPPORTED_COUNTRIES: Record<string, CountryConfig> = {
     currencySymbol: 'GH₵',
     flag: 'GH',
     enabled: true,
-    supportedGateways: ['stripe_card', 'mpesa'],
+    supportedGateways: ['stripe_card'],
     defaultCommissionRate: 0.05,
   },
   RW: {
@@ -48,7 +48,7 @@ export const SUPPORTED_COUNTRIES: Record<string, CountryConfig> = {
     currencySymbol: 'FRw',
     flag: 'RW',
     enabled: true,
-    supportedGateways: ['stripe_card', 'mpesa'],
+    supportedGateways: ['stripe_card'],
     defaultCommissionRate: 0.05,
   },
   US: {

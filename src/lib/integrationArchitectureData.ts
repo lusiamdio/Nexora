@@ -9,7 +9,7 @@ import {
 
 export const INITIAL_INTEGRATION_CONNECTIONS: IntegrationConnection[] = [
   // =========================================================================
-  // PILLAR 1: PAYMENTS & TICKET CHECKOUT (P1) — STRIPE & M-PESA ONLY
+  // PILLAR 1: PAYMENTS & TICKET CHECKOUT (P1) — STRIPE ONLY
   // =========================================================================
   {
     id: 'stripe',
@@ -20,8 +20,8 @@ export const INITIAL_INTEGRATION_CONNECTIONS: IntegrationConnection[] = [
     priority: 'P1',
     priorityGuide: 'P1 — Essential for Launch',
     status: 'connected',
-    badge: 'Global Diaspora Checkout',
-    description: 'Global card acceptance, payment intents, automated refunds, and marketplace payouts supporting Visa, Mastercard, AMEX in USD, EUR, and GBP.',
+    badge: 'Global Card & Connect EFT',
+    description: 'Global card acceptance, payment intents, automated refunds, and Stripe Connect marketplace payouts supporting Visa, Mastercard, AMEX, Apple Pay, and Google Pay.',
     supportedRegions: ['Global', 'ZA', 'KE', 'NG'],
     authType: 'api_key',
     webhookSecretConfigured: true,
@@ -42,37 +42,6 @@ export const INITIAL_INTEGRATION_CONNECTIONS: IntegrationConnection[] = [
     failedQueueCount: 0,
     docsUrl: 'https://stripe.com/docs/api',
     endpointUrl: 'https://api.stripe.com/v1/checkout/sessions',
-  },
-  {
-    id: 'mpesa',
-    name: 'Safaricom M-Pesa Express',
-    provider: 'Safaricom PLC',
-    pillar: 'payments',
-    pillarLabel: 'Payments & Checkout',
-    priority: 'P1',
-    priorityGuide: 'P1 — Essential for Launch',
-    status: 'connected',
-    badge: 'Direct Carrier Billing (STK Push)',
-    description: 'Instant phone prompt checkout for mobile money across Kenya and East Africa with instant PIN authorization and B2C refunds.',
-    supportedRegions: ['KE', 'TZ'],
-    authType: 'oauth2',
-    webhookSecretConfigured: true,
-    vaultSecretRef: 'vault://sec-prod-mpesa-daraja-v2',
-    latencyMs: 51,
-    uptime: '99.96%',
-    lastPingStatus: 'healthy',
-    lastSyncedAt: new Date(Date.now() - 1000 * 60 * 2).toISOString(),
-    syncedRecordsCount: 9340,
-    features: {
-      stkPushPrompt: true,
-      b2cDisbursements: true,
-      instantReversals: true,
-      qrPassIntegration: true,
-    },
-    idempotencyStrict: true,
-    failedQueueCount: 0,
-    docsUrl: 'https://developer.safaricom.co.ke',
-    endpointUrl: 'https://api.safaricom.co.ke/mpesa/stkpush/v1/processrequest',
   },
 
   // =========================================================================
@@ -781,7 +750,7 @@ export const NEXORA_DATABASE_ENTITIES: NexoraCoreEntity[] = [
     fields: [
       { name: 'id', type: 'VARCHAR', nullable: false, description: 'Payment record ID' },
       { name: 'order_id', type: 'VARCHAR', nullable: false, description: 'Foreign key to orders' },
-      { name: 'provider', type: 'VARCHAR', nullable: false, description: 'stripe_card | mpesa' },
+      { name: 'provider', type: 'VARCHAR', nullable: false, description: 'stripe_card' },
       { name: 'provider_reference', type: 'VARCHAR', nullable: false, description: 'Gateway transaction reference (e.g. cs_live_948102948)' },
       { name: 'amount_settled_minor', type: 'BIGINT', nullable: false, description: 'Verified funds received' },
       { name: 'idempotency_key', type: 'VARCHAR', nullable: false, description: 'Unique key preventing double-charge' },
@@ -830,7 +799,7 @@ export const NEXORA_DATABASE_ENTITIES: NexoraCoreEntity[] = [
     description: 'Active provider adapters, account scopes, credentials vault pointers, and operational health telemetry.',
     primaryKey: 'id (VARCHAR)',
     fields: [
-      { name: 'id', type: 'VARCHAR', nullable: false, description: 'Provider identifier (e.g. stripe, mpesa, twilio, zoom)' },
+      { name: 'id', type: 'VARCHAR', nullable: false, description: 'Provider identifier (e.g. stripe, twilio, zoom)' },
       { name: 'pillar', type: 'VARCHAR', nullable: false, description: 'payments | communication | maps_venues | virtual_events | marketing_crm | ai_automation' },
       { name: 'priority', type: 'VARCHAR', nullable: false, description: 'P1 | P2 | P3' },
       { name: 'status', type: 'VARCHAR', nullable: false, description: 'connected | disconnected | degraded | sandbox' },
@@ -936,8 +905,8 @@ export const INTEGRATION_FLOW_DEFINITIONS: Record<
         stepNumber: 3,
         title: 'Pending Order Created & Provider Checkout Initiated',
         subsystem: 'Integration Layer',
-        providerName: 'Stripe / M-Pesa',
-        action: 'Order record created with status="created". Integration Layer dispatches payment initiation to Stripe or M-Pesa.',
+        providerName: 'Stripe Checkout',
+        action: 'Order record created with status="created". Integration Layer dispatches Checkout Session initiation to Stripe.',
         payloadSnippet: JSON.stringify({ orderReference: 'NX-948210', gateway: 'stripe_card', customer: 'nomvula.dlamini@example.com', amountMinor: 175950, currency: 'ZAR', callbackUrl: 'https://nexora.africa/checkout/callback' }, null, 2),
         idempotencyKey: 'STRIPE_IDEMP_948102948',
         status: 'completed',
@@ -1096,8 +1065,8 @@ export const INTEGRATION_FLOW_DEFINITIONS: Record<
         stepNumber: 3,
         title: 'Gateway Reversal Call to Payment Provider',
         subsystem: 'Integration Layer',
-        providerName: 'Stripe / M-Pesa',
-        action: 'Nexora calls provider refund API with transaction reference and idempotency key. Gateway initiates refund back to original source card or M-Pesa wallet.',
+        providerName: 'Stripe Refunds API',
+        action: 'Nexora calls Stripe Refunds API with transaction reference and idempotency key. Gateway initiates refund back to original source card.',
         payloadSnippet: JSON.stringify({ gatewayAction: 'refund.create', reference: 're_stripe_66491028', amountMinor: 351900, status: 'succeeded' }, null, 2),
         idempotencyKey: 'idemp_rfnd_9948201',
         status: 'completed',
@@ -1267,24 +1236,6 @@ export const INITIAL_DEAD_LETTER_QUEUE: DeadLetterQueueItem[] = [
     receivedAt: new Date(Date.now() - 1000 * 60 * 95).toISOString(),
     failedAttempts: 5,
     lastError: 'HTTP 403: Invalid cryptographic HMAC-SHA256 signature against STRIPE_WEBHOOK_SECRET.',
-    status: 'quarantined',
-  },
-  {
-    id: 'dlq-evt-002',
-    eventId: 'evt_sim_timeout_7749',
-    provider: 'Safaricom M-Pesa Daraja',
-    eventType: 'c2b.validation',
-    payload: JSON.stringify({
-      TransactionType: 'CustomerPayBillOnline',
-      TransID: 'MPESA_RETRY_ERR_91',
-      TransAmount: '12000.00',
-      BusinessShortCode: '600982',
-      MSISDN: '254722401928'
-    }, null, 2),
-    signatureHeader: 'M-PESA-TOKEN-EXPIRED-66',
-    receivedAt: new Date(Date.now() - 1000 * 60 * 220).toISOString(),
-    failedAttempts: 4,
-    lastError: 'HTTP 504: Gateway timeout acknowledging M-Pesa Daraja callback.',
     status: 'quarantined',
   },
 ];

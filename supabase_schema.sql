@@ -74,12 +74,7 @@ END $$;
 
 DO $$ BEGIN
   CREATE TYPE payment_provider AS ENUM (
-    'paystack',
-    'flutterwave',
-    'mpesa',
-    'ozow',
-    'stripe_card',
-    'sandbox'
+    'stripe_card'
   );
 EXCEPTION
   WHEN duplicate_object THEN null;
@@ -401,9 +396,9 @@ CREATE TABLE IF NOT EXISTS public.orders (
   
   payment_status order_status NOT NULL DEFAULT 'created',
   payment_method TEXT NOT NULL,
-  payment_provider payment_provider NOT NULL DEFAULT 'paystack',
-  payment_rail TEXT CHECK (payment_rail IS NULL OR payment_rail IN ('card', 'ozow', 'momo', 'free')),
-  mobile_money_channel TEXT CHECK (mobile_money_channel IS NULL OR mobile_money_channel IN ('M-Pesa', 'MTN MoMo', 'Airtel Money')),
+  payment_provider payment_provider NOT NULL DEFAULT 'stripe_card',
+  payment_rail TEXT CHECK (payment_rail IS NULL OR payment_rail IN ('card', 'free')),
+  mobile_money_channel TEXT,
   transaction_reference TEXT NOT NULL,
   promo_code_applied TEXT,
   completed_at TIMESTAMPTZ,
@@ -620,7 +615,7 @@ CREATE TABLE IF NOT EXISTS public.country_launch_gates (
   support_escalation_tested BOOLEAN NOT NULL DEFAULT true,
   e2e_test_passed BOOLEAN NOT NULL DEFAULT true,
   paid_sales_authorized BOOLEAN NOT NULL DEFAULT true,
-  supported_gateways payment_provider[] DEFAULT ARRAY['paystack', 'stripe_card']::payment_provider[],
+  supported_gateways payment_provider[] DEFAULT ARRAY['stripe_card']::payment_provider[],
   default_commission_rate NUMERIC(5, 4) NOT NULL DEFAULT 0.0500,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
 );
@@ -1792,31 +1787,12 @@ LANGUAGE plpgsql AS $$
 DECLARE
   v_organizer_id UUID;
 BEGIN
-  IF NEW.payment_provider = 'sandbox'::public.payment_provider
-     AND (NEW.payment_status IN ('processing'::public.order_status, 'succeeded'::public.order_status)
-          OR NEW.payment_rail IS NOT NULL) THEN
-    RAISE EXCEPTION 'Sandbox simulation rail is disabled. Select Card, Instant EFT, or Mobile Money (M-Pesa, MTN MoMo, Airtel Money)';
+  IF NEW.payment_provider IS DISTINCT FROM 'stripe_card'::public.payment_provider THEN
+    NEW.payment_provider := 'stripe_card'::public.payment_provider;
   END IF;
 
-  IF NEW.payment_rail = 'momo' THEN
-    IF NEW.mobile_money_channel NOT IN ('M-Pesa', 'MTN MoMo', 'Airtel Money') THEN
-      RAISE EXCEPTION 'Mobile Money orders require channel M-Pesa, MTN MoMo, or Airtel Money';
-    END IF;
-    IF NEW.mobile_money_channel = 'M-Pesa' THEN
-      NEW.payment_provider := 'mpesa'::public.payment_provider;
-    ELSE
-      NEW.payment_provider := 'flutterwave'::public.payment_provider;
-    END IF;
-  ELSIF NEW.payment_rail = 'ozow' THEN
-    NEW.payment_provider := 'ozow'::public.payment_provider;
-  ELSIF NEW.payment_rail = 'card' THEN
-    IF NEW.payment_provider NOT IN (
-      'paystack'::public.payment_provider,
-      'flutterwave'::public.payment_provider,
-      'stripe_card'::public.payment_provider
-    ) THEN
-      RAISE EXCEPTION 'Card payments must route through paystack, flutterwave, or stripe_card';
-    END IF;
+  IF NEW.payment_rail IS NOT NULL AND NEW.payment_rail NOT IN ('card', 'free') THEN
+    RAISE EXCEPTION 'Only Stripe card checkout (card) or complimentary (free) rails are supported.';
   END IF;
 
   IF NEW.total_minor > 0 THEN
@@ -2013,23 +1989,15 @@ BEGIN
     );
   END IF;
 
-  IF v_provider = 'sandbox'::public.payment_provider THEN
-    RETURN jsonb_build_object(
-      'success', false,
-      'error', 'Sandbox payment method is not permitted for ticket settlement.'
-    );
+  IF v_provider IS DISTINCT FROM 'stripe_card'::public.payment_provider THEN
+    v_provider := 'stripe_card'::public.payment_provider;
   END IF;
 
-  IF v_rail = 'momo' THEN
-    IF v_momo_channel NOT IN ('M-Pesa', 'MTN MoMo', 'Airtel Money') THEN
-      RETURN jsonb_build_object(
-        'success', false,
-        'error', 'Mobile Money checkout requires channel M-Pesa, MTN MoMo, or Airtel Money.'
-      );
-    END IF;
-    v_provider := CASE WHEN v_momo_channel = 'M-Pesa' THEN 'mpesa'::public.payment_provider ELSE 'flutterwave'::public.payment_provider END;
-  ELSIF v_rail = 'ozow' THEN
-    v_provider := 'ozow'::public.payment_provider;
+  IF v_rail IS NOT NULL AND v_rail NOT IN ('card', 'free') THEN
+    RETURN jsonb_build_object(
+      'success', false,
+      'error', 'Only Stripe card checkout or complimentary passes are permitted.'
+    );
   END IF;
 
   FOR v_item IN
@@ -2394,12 +2362,12 @@ INSERT INTO public.country_launch_gates (
   refund_procedures_documented, tax_invoicing_reviewed, privacy_popia_ready,
   support_escalation_tested, e2e_test_passed, paid_sales_authorized, supported_gateways
 ) VALUES 
-('ZA', 'South Africa', '🇿🇦', 'ZAR', 1, true, true, true, true, true, true, true, true, true, true, ARRAY['paystack', 'ozow', 'stripe_card']::payment_provider[]),
-('KE', 'Kenya', '🇰🇪', 'KES', 1, true, true, true, true, true, true, true, true, true, true, ARRAY['mpesa', 'flutterwave', 'paystack']::payment_provider[]),
-('NG', 'Nigeria', '🇳🇬', 'NGN', 1, true, true, true, true, true, true, true, true, true, true, ARRAY['paystack', 'flutterwave']::payment_provider[]),
-('GH', 'Ghana', '🇬🇭', 'GHS', 2, true, true, true, true, true, true, true, true, true, true, ARRAY['flutterwave', 'paystack']::payment_provider[]),
-('RW', 'Rwanda', '🇷🇼', 'RWF', 2, true, true, true, true, true, true, true, true, true, true, ARRAY['flutterwave', 'mpesa']::payment_provider[]),
-('EG', 'Egypt', '🇪🇬', 'USD', 3, true, true, true, true, true, true, true, true, true, true, ARRAY['stripe_card', 'paystack']::payment_provider[])
+('ZA', 'South Africa', '🇿🇦', 'ZAR', 1, true, true, true, true, true, true, true, true, true, true, ARRAY['stripe_card']::payment_provider[]),
+('KE', 'Kenya', '🇰🇪', 'KES', 1, true, true, true, true, true, true, true, true, true, true, ARRAY['stripe_card']::payment_provider[]),
+('NG', 'Nigeria', '🇳🇬', 'NGN', 1, true, true, true, true, true, true, true, true, true, true, ARRAY['stripe_card']::payment_provider[]),
+('GH', 'Ghana', '🇬🇭', 'GHS', 2, true, true, true, true, true, true, true, true, true, true, ARRAY['stripe_card']::payment_provider[]),
+('RW', 'Rwanda', '🇷🇼', 'RWF', 2, true, true, true, true, true, true, true, true, true, true, ARRAY['stripe_card']::payment_provider[]),
+('EG', 'Egypt', '🇪🇬', 'USD', 3, true, true, true, true, true, true, true, true, true, true, ARRAY['stripe_card']::payment_provider[])
 ON CONFLICT (country_code) DO NOTHING;
 
 -- ============================================================================

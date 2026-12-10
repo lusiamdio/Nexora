@@ -85,7 +85,7 @@ export const LegalPage: React.FC<LegalPageProps> = ({ type, onBack, theme = 'dar
         },
         {
           heading: '3. Payment Rail Isolation and PCI-DSS',
-          body: `All Stripe credit/debit card and Safaricom M-Pesa mobile money integrations run via dedicated tokenized endpoints. NEXORA operates under PCI-DSS Level 1 compliant standards, ensuring sensitive cardholder numbers never touch unencrypted storage.`
+          body: `All Stripe credit/debit card integrations run via dedicated tokenized endpoints. NEXORA operates under PCI-DSS Level 1 compliant standards, ensuring sensitive cardholder numbers never touch unencrypted storage.`
         },
         {
           heading: '4. Zero-Trust Access Control (RBAC)',

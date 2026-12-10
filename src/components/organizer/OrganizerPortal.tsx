@@ -456,7 +456,7 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
             `EFT payout ${formatCurrency(
               req.amountMinor,
               req.currency
-            )} queued for settlement. Add WISE_API_TOKEN / WISE_PROFILE_ID, STRIPE_SECRET_KEY, or M-Pesa B2C secrets in Settings > Secrets for live bank dispatch.`
+            )} queued for settlement. Add STRIPE_SECRET_KEY in Settings > Secrets for live bank dispatch.`
           );
         } else {
           setWalletError(
@@ -1354,7 +1354,7 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                       Publish a New Pan-African Event
                     </h2>
                     <p className={`text-xs ${isDarkTheme ? 'text-[#9CA3AF]' : 'text-[#6B7280]'}`}>
-                      End-to-end studio with live previews, multi-currency ticketing, and Stripe / M-Pesa settlement.
+                      End-to-end studio with live previews, multi-currency ticketing, and Stripe settlement.
                     </p>
                   </div>
 
@@ -2993,7 +2993,7 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                     </div>
 
                     <div className="text-[11px] text-[#9CA3AF]">
-                      Supports direct Stripe and M-Pesa checkout within an isolated iFrame container.
+                      Supports direct Stripe Checkout within an isolated iFrame container.
                     </div>
                   </div>
 
@@ -3095,7 +3095,7 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
                 <div>
                   <h2 className="text-xl font-black tracking-tight">Organizer Nexora Wallet &amp; T+4 EFT</h2>
                   <p className={`text-xs ${isDarkTheme ? 'text-[#9CA3AF]' : 'text-[#6B7280]'}`}>
-                    Stripe &amp; M-Pesa ticket proceeds credit your Nexora Wallet immediately and clear for real-time EFT bank transfer 4 business days (Mon–Fri) after each event ends.
+                    Stripe ticket proceeds credit your Nexora Wallet immediately and clear for real-time EFT bank transfer 4 business days (Mon–Fri) after each event ends.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -3125,35 +3125,46 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
 
               {/* Live Server EFT Clearing Gateway Banner */}
               {eftGatewayStatus && (
-                <div className={`px-4 py-3 rounded-xl text-xs flex flex-wrap items-center justify-between gap-3 ${
+                <div className={`px-4 py-3 rounded-xl text-xs space-y-1.5 ${
                   isDarkTheme ? 'bg-[#111827] ring-1 ring-white/10' : 'bg-white ring-1 ring-black/10'
                 }`}>
-                  <div className="flex flex-wrap items-center gap-2 font-mono">
-                    <span className={`w-2 h-2 rounded-full ${
-                      eftGatewayStatus.eft.wiseConfigured ||
-                      eftGatewayStatus.eft.stripeConfigured ||
-                      eftGatewayStatus.eft.mpesaB2cConfigured
-                        ? 'bg-emerald-500 animate-pulse'
-                        : 'bg-amber-500'
-                    }`} />
-                    <span className="font-bold">Live EFT Settlement Engine:</span>
-                    <span className="text-[#6B7280]">
-                      Rule: T+{eftGatewayStatus.settlementBusinessDays} Business Days Post-Event
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2 font-mono">
+                      <span className={`w-2 h-2 rounded-full ${
+                        eftGatewayStatus.eft.stripeConfigured
+                          ? 'bg-emerald-500 animate-pulse'
+                          : eftGatewayStatus.eft.stripeKeyStatus === 'expired'
+                            ? 'bg-red-500'
+                            : 'bg-amber-500'
+                      }`} />
+                      <span className="font-bold">Live EFT Settlement Engine:</span>
+                      <span className="text-[#6B7280]">
+                        Rule: T+{eftGatewayStatus.settlementBusinessDays} Business Days Post-Event
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                      <span className={
+                        eftGatewayStatus.eft.stripeConfigured
+                          ? 'text-emerald-500 font-bold'
+                          : eftGatewayStatus.eft.stripeKeyStatus === 'expired'
+                            ? 'text-red-500 font-bold'
+                            : 'text-amber-500 font-bold'
+                      }>
+                        Stripe Connect EFT: {
+                          eftGatewayStatus.eft.stripeConfigured
+                            ? (eftGatewayStatus.eft.stripeKeyStatus === 'test' ? 'Test Mode' : 'LIVE')
+                            : eftGatewayStatus.eft.stripeKeyStatus === 'expired'
+                              ? 'Key Expired'
+                              : 'Standby'
+                        }
+                      </span>
+                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                    <span className={eftGatewayStatus.eft.wiseConfigured ? 'text-emerald-500 font-bold' : 'text-[#6B7280]'}>
-                      Wise EFT: {eftGatewayStatus.eft.wiseConfigured ? 'LIVE' : 'Standby'}
-                    </span>
-                    <span className="text-[#6B7280]">·</span>
-                    <span className={eftGatewayStatus.eft.stripeConfigured ? 'text-emerald-500 font-bold' : 'text-[#6B7280]'}>
-                      Stripe Connect: {eftGatewayStatus.eft.stripeConfigured ? 'LIVE' : 'Standby'}
-                    </span>
-                    <span className="text-[#6B7280]">·</span>
-                    <span className={eftGatewayStatus.eft.mpesaB2cConfigured ? 'text-emerald-500 font-bold' : 'text-[#6B7280]'}>
-                      M-Pesa B2C: {eftGatewayStatus.eft.mpesaB2cConfigured ? 'LIVE' : 'Standby'}
-                    </span>
-                  </div>
+                  {eftGatewayStatus.eft.stripeError && !eftGatewayStatus.eft.stripeConfigured && (
+                    <p className="text-[11px] font-mono text-amber-500">
+                      {eftGatewayStatus.eft.stripeError}
+                    </p>
+                  )}
                 </div>
               )}
 

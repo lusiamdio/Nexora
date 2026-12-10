@@ -74,7 +74,7 @@ export const CashlessTerminalModal: React.FC<CashlessTerminalModalProps> = ({
 
   // Attendee Top Up State
   const [topUpAmount, setTopUpAmount] = useState<number>(25000); // R250.00
-  const [selectedGateway, setSelectedGateway] = useState<string>('M-Pesa Mobile Money');
+  const [selectedGateway, setSelectedGateway] = useState<string>('Stripe Card (Visa / Mastercard)');
   const [isProcessing, setIsProcessing] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [creditRefresh, setCreditRefresh] = useState(0);
@@ -437,7 +437,6 @@ export const CashlessTerminalModal: React.FC<CashlessTerminalModalProps> = ({
                     <option value="NXR Loyalty Credits">
                       NXR Cashless & Loyalty Credits ({creditWallet.balanceTokens.toLocaleString()} NXR available)
                     </option>
-                    <option value="M-Pesa Mobile Money">M-Pesa Mobile Money (STK Push)</option>
                     <option value="Stripe Card (Visa / Mastercard)">Stripe 3D-Secure Card (Visa / Mastercard / Apple Pay)</option>
                   </select>
                 </div>

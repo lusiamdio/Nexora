@@ -4,7 +4,6 @@ import {
   ShieldCheck, 
   Clock, 
   CreditCard, 
-  Smartphone, 
   CheckCircle2, 
   AlertTriangle, 
   QrCode as QrIcon, 
@@ -24,9 +23,11 @@ import { formatCurrency, formatEventDate, formatEventTime } from '../../lib/curr
 import { sendTicketConfirmationEmail } from '../../lib/supabase';
 import { isSafeHttpsUrl } from '../../lib/security';
 import {
+  fetchPaymentGatewayStatus,
   initializeGatewayPayment,
   verifyGatewayPayment,
   LivePaymentGatewayProvider,
+  PaymentGatewayStatus,
 } from '../../lib/payments';
 
 interface CheckoutModalProps {
@@ -64,9 +65,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [referralCopied, setReferralCopied] = useState(false);
   const [applyCredits, setApplyCredits] = useState(false);
 
-  // Payment Selection (Stripe & M-Pesa only)
-  const [paymentProvider, setPaymentProvider] = useState<'stripe_card' | 'mpesa'>('stripe_card');
-  const [mpesaNumber, setMpesaNumber] = useState('');
+  // Payment Selection (Stripe only)
+  const [paymentProvider] = useState<'stripe_card'>('stripe_card');
 
   // Active Order & Issued Tickets
   const [order, setOrder] = useState<Order | null>(null);
@@ -77,15 +77,27 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     order: Order;
     provider: LivePaymentGatewayProvider;
     methodLabel: string;
-    mode: 'redirect' | 'stk_push';
+    mode: 'redirect';
     authorizationUrl?: string;
     gatewayReference?: string;
     customerMessage?: string;
   } | null>(null);
   const [isVerifyingGateway, setIsVerifyingGateway] = useState(false);
+  const [gatewayStatus, setGatewayStatus] = useState<PaymentGatewayStatus | null>(null);
 
   // Countdown reservation timer (10 mins)
   const [secondsRemaining, setSecondsRemaining] = useState(600);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    void fetchPaymentGatewayStatus().then(status => {
+      if (active && status) setGatewayStatus(status);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen || step >= 4) return;
@@ -294,25 +306,14 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       ? `NXR Cashless Credits (${(order.creditsRedeemedTokens || 0).toLocaleString()} NXR)`
       : isCreditOnlyOrder
         ? 'Complimentary Admission'
-        : paymentProvider === 'mpesa'
-          ? `M-Pesa · ${(mpesaNumber || phone).trim()}`
-          : 'Bank Card (Stripe 3DS)';
+        : 'Bank Card (Stripe 3DS)';
 
     if (isCreditOnlyOrder) {
       await finalizeVerifiedModalOrder(order, resolvedProvider, resolvedMethod);
       return;
     }
 
-    if (paymentProvider === 'mpesa') {
-      const cleaned = (mpesaNumber || phone).replace(/\D/g, '');
-      if (cleaned.length < 9) {
-        setCheckoutError('Enter a valid M-Pesa mobile number (e.g. +254 712 345 678).');
-        setStep(2);
-        return;
-      }
-    }
-
-    setProcessingStatus(`Initializing ${paymentProvider === 'stripe_card' ? 'Stripe' : 'M-Pesa'} settlement session...`);
+    setProcessingStatus('Initializing Stripe settlement session...');
     const gatewayProvider = paymentProvider as LivePaymentGatewayProvider;
     const initRes = await initializeGatewayPayment({
       provider: gatewayProvider,
@@ -320,7 +321,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       orderId: order.id,
       email: order.customerEmail,
       customerName: order.customerName,
-      phone: (mpesaNumber || phone).trim(),
+      phone: phone.trim(),
       eventTitle: event.title,
       amountMinor: order.totalMinor,
       currency: order.currency,
@@ -328,15 +329,13 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     });
 
     if (!initRes.initialized) {
-      setCheckoutError(initRes.error || 'Payment gateway secret key is not configured for this rail.');
+      setCheckoutError(initRes.error || 'Stripe secret key is not configured for this checkout.');
       setStep(2);
       return;
     }
 
     setProcessingStatus(
-      initRes.mode === 'stk_push'
-        ? initRes.customerMessage || `Approve the M-Pesa PIN prompt on ${mpesaNumber || phone}.`
-        : 'Authorize card payment in the secure Stripe window, then click Verify below.'
+      'Authorize card payment in the secure Stripe window, then click Verify below.'
     );
     setPendingGatewayTx({
       order,
@@ -591,71 +590,43 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 </p>
               </div>
 
-              {/* Payment Methods Options (Stripe & M-Pesa only) */}
+              {/* Payment Method (Stripe Only) */}
               <div className="space-y-2.5">
-
-                {/* Stripe Global Cards */}
-                <label className={`flex items-start gap-3 p-3.5 rounded-xl border cursor-pointer transition-colors ${
-                  paymentProvider === 'stripe_card' ? 'bg-[#F8F7F4] border-[#F6A623]' : 'border-[#E5E7EB]'
-                }`}>
-                  <input
-                    type="radio"
-                    name="paymentProvider"
-                    checked={paymentProvider === 'stripe_card'}
-                    onChange={() => setPaymentProvider('stripe_card')}
-                    className="mt-1 text-[#F6A623] focus:ring-[#F6A623]"
-                  />
+                <div className="flex items-start gap-3 p-3.5 rounded-xl border bg-[#F8F7F4] border-[#F6A623]">
+                  <CreditCard className="w-4 h-4 text-[#F6A623] mt-0.5 shrink-0" />
                   <div className="flex-1">
-                    <div className="flex items-center gap-2">
-                      <CreditCard className="w-4 h-4 text-[#F6A623]" />
+                    <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-bold text-[#111827]">Stripe (Visa, Mastercard & Global Cards)</span>
+                      {gatewayStatus && (
+                        <span
+                          className={`text-[10px] font-mono font-bold uppercase ${
+                            gatewayStatus.providers.stripe_card
+                              ? 'text-emerald-600'
+                              : gatewayStatus.stripeKeyStatus === 'expired'
+                                ? 'text-red-600'
+                                : 'text-amber-600'
+                          }`}
+                        >
+                          {gatewayStatus.providers.stripe_card
+                            ? gatewayStatus.stripeKeyStatus === 'test'
+                              ? 'Test Mode Ready'
+                              : 'Live Ready'
+                            : gatewayStatus.stripeKeyStatus === 'expired'
+                              ? 'Secret Key Expired'
+                              : 'Key Pending'}
+                        </span>
+                      )}
                     </div>
                     <p className="text-xs text-[#6B7280] mt-0.5">
                       Hosted 3D-Secure 2.0 Stripe Checkout with tokenized card authorization.
                     </p>
-                  </div>
-                </label>
-
-                {/* M-Pesa Mobile Money */}
-                <div className={`p-3.5 rounded-xl border transition-colors ${
-                  paymentProvider === 'mpesa' ? 'bg-[#F8F7F4] border-[#F6A623]' : 'border-[#E5E7EB]'
-                }`}>
-                  <label className="flex items-start gap-3 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="paymentProvider"
-                      checked={paymentProvider === 'mpesa'}
-                      onChange={() => setPaymentProvider('mpesa')}
-                      className="mt-1 text-[#F6A623] focus:ring-[#F6A623]"
-                    />
-                    <div className="flex-1">
-                      <div className="flex items-center gap-2">
-                        <Smartphone className="w-4 h-4 text-emerald-600" />
-                        <span className="text-sm font-bold text-[#111827]">M-Pesa Mobile Money</span>
-                      </div>
-                      <p className="text-xs text-[#6B7280] mt-0.5">
-                        Direct Safaricom M-Pesa Express STK Push prompt to your handset.
+                    {gatewayStatus && !gatewayStatus.providers.stripe_card && gatewayStatus.stripeError && totalMinor > 0 && (
+                      <p className="text-[11px] font-mono text-red-600 mt-1.5">
+                        {gatewayStatus.stripeError}
                       </p>
-                    </div>
-                  </label>
-                  {paymentProvider === 'mpesa' && (
-                    <div className="mt-3 pl-7 space-y-2">
-                      <div>
-                        <label className="block text-[11px] font-medium text-[#4B5563] mb-1">
-                          M-Pesa Mobile Number
-                        </label>
-                        <input
-                          type="tel"
-                          value={mpesaNumber}
-                          onChange={e => setMpesaNumber(e.target.value)}
-                          placeholder="+254 712 345 678"
-                          className="w-full max-w-xs px-3 py-1.5 text-xs bg-white border border-[#D1D5DB] rounded font-mono"
-                        />
-                      </div>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
-
               </div>
 
               {/* Total Summary */}

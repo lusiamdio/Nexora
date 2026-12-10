@@ -1248,7 +1248,7 @@ export async function createOrderInSupabase(
         currency: order.currency,
         payment_status: 'created',
         payment_method: order.paymentMethod || 'pending',
-        payment_provider: order.paymentProvider === 'nexora_credits' ? 'nexora_credits' : 'sandbox',
+        payment_provider: order.paymentProvider === 'nexora_credits' ? 'nexora_credits' : 'stripe_card',
         transaction_reference: order.transactionReference,
         promo_code_applied: order.promoCodeApplied || null,
         credits_redeemed_tokens: order.creditsRedeemedTokens || 0,
@@ -1316,12 +1316,10 @@ export async function finalizeOrderPaymentInSupabase(params: {
     const dbProvider =
       params.paymentProvider === 'sandbox' ? 'stripe_card' : params.paymentProvider;
     const paymentRail =
-      params.paymentProvider === 'mpesa'
-        ? 'momo'
-        : params.paymentProvider === 'nexora_credits' || params.order.totalMinor === 0
-          ? 'free'
-          : 'card';
-    const momoChannel = params.paymentProvider === 'mpesa' ? 'M-Pesa' : null;
+      params.paymentProvider === 'nexora_credits' || params.order.totalMinor === 0
+        ? 'free'
+        : 'card';
+    const momoChannel = null;
 
     const { data, error } = await supabase.rpc('finalize_order_payment', {
       p_order_id: params.order.id,

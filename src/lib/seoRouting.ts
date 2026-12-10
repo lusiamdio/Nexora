@@ -260,7 +260,7 @@ const MARKETPLACE_FAQS = [
   },
   {
     q: 'Which payment methods are natively supported?',
-    a: 'Attendees can pay using M-Pesa (Kenya & East Africa STK Push) or Stripe (international Visa, Mastercard, AMEX, Apple Pay, and Google Pay).',
+    a: 'Attendees can pay globally using Stripe (international Visa, Mastercard, AMEX, Apple Pay, and Google Pay) with 3D-Secure verification.',
   },
   {
     q: 'Can we configure tiered ticket releases and strict venue capacity caps?',

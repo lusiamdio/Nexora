@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Zap, 
   CreditCard, 
@@ -42,6 +42,7 @@ import {
 import { ThirdPartyIntegration, CustomWebhookEndpoint, WebhookDeliveryLog, OrganizerProfile } from '../../types';
 import { store } from '../../lib/store';
 import { generateRandomHex, isSafeHttpsUrl } from '../../lib/security';
+import { fetchIntegrationsStatus, PlatformIntegrationsStatus } from '../../lib/payments';
 
 interface IntegrationsManagerProps {
   organizer: OrganizerProfile;
@@ -60,12 +61,26 @@ export const IntegrationsManager: React.FC<IntegrationsManagerProps> = ({
   const [integrations, setIntegrations] = useState<ThirdPartyIntegration[]>(() => 
     store.getOrganizerIntegrations(organizer.id)
   );
+  const [serverKeyStatus, setServerKeyStatus] = useState<PlatformIntegrationsStatus | null>(null);
   const [customWebhooks, setCustomWebhooks] = useState<CustomWebhookEndpoint[]>(() => 
     store.getCustomWebhooks(organizer.id)
   );
   const [deliveryLogs, setDeliveryLogs] = useState<WebhookDeliveryLog[]>(() => 
     store.getWebhookDeliveryLogs(organizer.id)
   );
+
+  useEffect(() => {
+    let active = true;
+    void fetchIntegrationsStatus().then((status) => {
+      if (!active || !status) return;
+      setServerKeyStatus(status);
+      const synced = store.syncServerIntegrationStatus(organizer.id, status.stripe);
+      setIntegrations(synced);
+    });
+    return () => {
+      active = false;
+    };
+  }, [organizer.id]);
 
   // Filters
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -351,6 +366,64 @@ export const IntegrationsManager: React.FC<IntegrationsManagerProps> = ({
             </div>
           </div>
         </div>
+
+        {/* LIVE PLATFORM KEYS BAR */}
+        {serverKeyStatus && (
+          <div className={`p-4 rounded-xl border space-y-2.5 ${isDark ? 'bg-[#151D2C] border-[#253247]' : 'bg-neutral-50 border-[#E5E7EB]'}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-mono uppercase tracking-wider font-bold">
+                Platform Runtime Secrets &amp; Gateway Health
+              </span>
+              <span className={`text-[11px] font-mono font-bold ${
+                serverKeyStatus.stripe.active ? 'text-emerald-500' : 'text-amber-500'
+              }`}>
+                Stripe Payments &amp; EFT: {
+                  serverKeyStatus.stripe.active
+                    ? (serverKeyStatus.stripe.status === 'test' ? 'Active (Test Mode)' : 'LIVE & Verified')
+                    : serverKeyStatus.stripe.status === 'expired'
+                      ? 'Expired Secret Key — Update in Settings > Secrets'
+                      : serverKeyStatus.stripe.configured
+                        ? 'Invalid Key'
+                        : 'Pending Key'
+                }
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2 text-[10px] font-mono">
+              {[
+                { label: 'Stripe Checkout & EFT', ok: serverKeyStatus.stripe.active, expired: serverKeyStatus.stripe.status === 'expired' },
+                { label: 'Stripe Webhook', ok: serverKeyStatus.stripe.webhookConfigured },
+                { label: 'Supabase DB', ok: serverKeyStatus.supabase.configured },
+                { label: 'Supabase Auto-Sweep', ok: serverKeyStatus.supabase.serviceRoleConfigured },
+                { label: 'Quicket Sync', ok: serverKeyStatus.quicket.ready },
+                { label: 'Zernio Email', ok: serverKeyStatus.zernio.configured },
+                { label: 'MailerLite', ok: serverKeyStatus.mailerlite.configured },
+                { label: 'Alchemy Web3', ok: serverKeyStatus.alchemy.configured },
+                { label: 'Google Maps', ok: serverKeyStatus.googleMaps.configured },
+                { label: 'Gemini & OpenAI', ok: serverKeyStatus.gemini.configured && serverKeyStatus.openai.configured },
+              ].map((svc) => (
+                <span
+                  key={svc.label}
+                  className={`px-2 py-1 rounded border ${
+                    svc.ok
+                      ? 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
+                      : svc.expired
+                        ? 'bg-red-500/15 text-red-400 border-red-500/30'
+                        : 'bg-amber-500/15 text-amber-500 border-amber-500/30'
+                  }`}
+                >
+                  {svc.ok ? '● ' : '○ '}
+                  {svc.label}
+                  {svc.expired ? ' (Expired)' : ''}
+                </span>
+              ))}
+            </div>
+            {serverKeyStatus.stripe.error && (
+              <p className="text-[11px] text-amber-400 font-mono">
+                {serverKeyStatus.stripe.error}
+              </p>
+            )}
+          </div>
+        )}
       </div>
 
       {/* 2. CATEGORY TABS & SEARCH BAR */}

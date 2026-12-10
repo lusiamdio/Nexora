@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
-  AlertTriangle,
   CheckCircle2,
   Download,
   KeyRound,
@@ -13,7 +12,7 @@ import {
   Users,
   ShoppingBag,
 } from 'lucide-react';
-import { Event, OrganizerProfile } from '../../types';
+import { Event, OrganizerProfile, TicketTier } from '../../types';
 import { store } from '../../lib/store';
 import {
   checkInQuicketGuest,
@@ -189,27 +188,31 @@ export const QuicketSyncPanel: React.FC<QuicketSyncPanelProps> = ({
     setImportingEventId(qkEvt.id);
     try {
       const zeroDecimal = qkEvt.currency === 'RWF';
-      const mappedTiers = qkEvt.tickets.map((t, i) => ({
+      const nowIso = new Date().toISOString();
+      const mappedTiers: TicketTier[] = qkEvt.tickets.map((t, i) => ({
         id: `tier-qk-${qkEvt.id}-${i + 1}`,
+        eventId: '',
         name: t.name,
         description: `Imported from Quicket Event #${qkEvt.id}`,
         priceMinor: zeroDecimal ? Math.round(t.priceMajor) : Math.round(t.priceMajor * 100),
         currency: qkEvt.currency,
         capacity: Math.max(10, t.capacity),
         remaining: Math.max(10, t.remaining),
-        type: (t.priceMajor > 0 ? 'paid' : 'free') as 'paid' | 'free',
+        minPerOrder: 1,
         maxPerOrder: 10,
+        salesStart: nowIso,
+        salesEnd: qkEvt.endDate,
+        status: 'active',
       }));
 
       const res = await store.createEventAsync({
         slug: `qk-${qkEvt.id}-${qkEvt.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32)}`,
         title: qkEvt.title,
-        subtitle: `Synced from Quicket #${qkEvt.id}`,
+        shortSummary: `Synced from Quicket #${qkEvt.id}`,
         category: 'Concerts & Music',
         format: 'in_person',
         status: 'draft',
         featured: false,
-        trending: false,
         startDate: qkEvt.startDate,
         endDate: qkEvt.endDate,
         timezone: 'Africa/Johannesburg',
@@ -218,14 +221,19 @@ export const QuicketSyncPanel: React.FC<QuicketSyncPanelProps> = ({
           address: qkEvt.venueName,
           city: qkEvt.city,
           country: qkEvt.country,
-          lat: -33.9249,
-          lng: 18.4241,
+          coordinates: { lat: -33.9249, lng: 18.4241 },
         },
         coverImage: qkEvt.imageUrl || 'https://images.unsplash.com/photo-1540575467063-178a50c2df87?auto=format&fit=crop&w=1200&q=80',
-        organizer,
+        organizer: {
+          id: organizer.id,
+          name: organizer.name,
+          verified: Boolean(organizer.verified),
+          rating: 4.9,
+          bio: organizer.bio,
+        },
         tickets: mappedTiers,
         description: qkEvt.description || `Imported from Quicket Event #${qkEvt.id}.`,
-        highlights: ['Quicket Event Sync'],
+        tags: ['Quicket Sync'],
         refundPolicy: 'Managed under organizer Quicket & NEXORA refund terms.',
         currency: qkEvt.currency,
       });

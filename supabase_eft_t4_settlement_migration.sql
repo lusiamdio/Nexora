@@ -39,7 +39,7 @@ ALTER TABLE public.payout_requests
   DROP CONSTRAINT IF EXISTS payout_requests_payout_rail_check;
 ALTER TABLE public.payout_requests
   ADD CONSTRAINT payout_requests_payout_rail_check
-  CHECK (payout_rail IN ('eft', 'stripe_connect', 'mpesa_b2c'));
+  CHECK (payout_rail IN ('eft', 'stripe_connect'));
 
 -- ----------------------------------------------------------------------------
 -- 2. T+4 BUSINESS DAYS CALCULATION & EFT CLEARING FUNCTIONS
@@ -535,12 +535,7 @@ BEGIN
 
   v_tx_ref := 'EFT-' || upper(substring(encode(gen_random_bytes(5), 'hex'), 1, 10));
   v_masked_dest := trim(v_org.bank_name) || ' ••••' || right(trim(v_org.bank_account_number), 4);
-  v_rail := CASE
-    WHEN lower(trim(COALESCE(v_org.bank_name, ''))) LIKE '%mpesa%'
-      OR lower(trim(COALESCE(v_org.bank_name, ''))) LIKE '%m-pesa%'
-    THEN 'mpesa_b2c'
-    ELSE 'eft'
-  END;
+  v_rail := 'eft';
 
   INSERT INTO public.payout_requests (
     organizer_id,

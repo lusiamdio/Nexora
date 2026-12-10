@@ -722,18 +722,6 @@ const INITIAL_THIRD_PARTY_INTEGRATIONS: ThirdPartyIntegration[] = [
     config: { mode: 'sandbox', autoSync: false },
   },
   {
-    id: 'mpesa',
-    name: 'Safaricom M-Pesa Express',
-    category: 'payment',
-    categoryLabel: 'Mobile Money',
-    iconName: 'smartphone',
-    description: 'Direct STK Push prompt for M-Pesa checkout and B2C settlement with instant handset PIN authorization.',
-    status: 'disconnected',
-    badge: 'Direct Carrier Billing',
-    docsUrl: 'https://developer.safaricom.co.ke',
-    config: { mode: 'sandbox', autoSync: false },
-  },
-  {
     id: 'mailchimp',
     name: 'Mailchimp Audience Sync',
     category: 'marketing',
@@ -2592,9 +2580,6 @@ class NexoraStore {
     }
 
     const destination = `${bankName} ••••${accountNumber.slice(-4)}`;
-    const isMpesa =
-      currency.toUpperCase() === 'KES' &&
-      (bankName.toLowerCase().includes('mpesa') || bankName.toLowerCase().includes('m-pesa'));
 
     const req: PayoutRequest = {
       id: 'pay-' + Date.now(),
@@ -2604,7 +2589,7 @@ class NexoraStore {
       status: 'pending',
       requestedAt: new Date().toISOString(),
       destinationAccount: destination,
-      payoutRail: isMpesa ? 'mpesa_b2c' : 'eft',
+      payoutRail: 'eft',
       settlementUnlockAt: new Date().toISOString(),
     };
 
@@ -3089,6 +3074,37 @@ class NexoraStore {
       status: newStatus,
       lastSyncedAt: newStatus === 'connected' ? new Date().toISOString() : item.lastSyncedAt
     });
+  }
+
+  public syncServerIntegrationStatus(
+    organizerId: string,
+    stripeStatus: { configured: boolean; active: boolean; status: string }
+  ): ThirdPartyIntegration[] {
+    const list = this.getOrganizerIntegrations(organizerId);
+    const stripeIdx = list.findIndex(i => i.id === 'stripe');
+    if (stripeIdx !== -1) {
+      const existing = list[stripeIdx];
+      list[stripeIdx] = {
+        ...existing,
+        status: stripeStatus.active ? 'connected' : 'disconnected',
+        badge: stripeStatus.active
+          ? stripeStatus.status === 'test'
+            ? 'Stripe Test Active'
+            : 'Live Gateway Active'
+          : stripeStatus.status === 'expired'
+            ? 'Secret Key Expired'
+            : 'Key Pending',
+        config: {
+          ...existing.config,
+          mode: stripeStatus.active && stripeStatus.status === 'test' ? 'sandbox' : stripeStatus.configured ? 'live' : 'sandbox',
+          autoSync: stripeStatus.active,
+        },
+        lastSyncedAt: stripeStatus.active ? new Date().toISOString() : existing.lastSyncedAt,
+      };
+      this.integrations[organizerId] = list;
+      saveToStorage('integrations_map', this.integrations);
+    }
+    return [...list];
   }
 
   // Custom Webhook Management

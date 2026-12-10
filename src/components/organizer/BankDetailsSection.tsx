@@ -34,7 +34,7 @@ interface BankDetailsSectionProps {
 
 const EFT_REGIONS = [
   { country: 'ZA', currency: 'ZAR', label: 'South Africa (ZAR · BankservAfrica EFT)' },
-  { country: 'KE', currency: 'KES', label: 'Kenya (KES · PesaLink / M-Pesa B2C)' },
+  { country: 'KE', currency: 'KES', label: 'Kenya (KES · PesaLink EFT)' },
   { country: 'NG', currency: 'NGN', label: 'Nigeria (NGN · NIBSS EFT)' },
   { country: 'GH', currency: 'GHS', label: 'Ghana (GHS · GhIPSS GIP)' },
   { country: 'RW', currency: 'RWF', label: 'Rwanda (RWF · RIPPS EFT)' },
@@ -223,7 +223,7 @@ export const BankDetailsSection: React.FC<BankDetailsSectionProps> = ({
       const ensuredOrg = await store.ensureOrganizerProfileAsync();
       const targetOrganizerId = ensuredOrg?.id || organizer.id;
 
-      // 1. Real-time server EFT format, IBAN Mod-97, ABA/Branch & Wise verification
+      // 1. Real-time server EFT format, IBAN Mod-97 & ABA/Branch verification
       const eftCheck = await verifyEftBankAccountOnServer({
         organizerId: targetOrganizerId,
         bankName: cleanBank,
@@ -730,13 +730,13 @@ export const BankDetailsSection: React.FC<BankDetailsSectionProps> = ({
               <li className="flex items-start gap-2">
                 <Clock className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#F6A623]" />
                 <span>
-                  Stripe & M-Pesa ticket proceeds credit your Nexora Wallet in real time and clear for EFT payout exactly <strong>4 business days (Mon–Fri) after each event ends</strong>.
+                  Stripe ticket proceeds credit your Nexora Wallet in real time and clear for EFT payout exactly <strong>4 business days (Mon–Fri) after each event ends</strong>.
                 </span>
               </li>
               <li className="flex items-start gap-2">
                 <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-500" />
                 <span>
-                  Transfers dispatch via live EFT rails (BankservAfrica / Wise EFT / Stripe Connect / M-Pesa B2C) with cryptographic webhook reconciliation.
+                  Transfers dispatch via Stripe Connect external bank EFT rails with cryptographic webhook reconciliation.
                 </span>
               </li>
               <li className="flex items-start gap-2">
@@ -783,7 +783,7 @@ export const BankDetailsSection: React.FC<BankDetailsSectionProps> = ({
                   {organizer.bankDetails.bankName} ({maskedAccount}) is active for T+4 EFT
                 </p>
                 <p className={`text-xs ${mutedTextClass}`}>
-                  Your events accept Stripe Card and M-Pesa ticket orders. Net proceeds settle to this bank account 4 business days after each event finishes.
+                  Your events accept Stripe Card ticket orders. Net proceeds settle to this bank account 4 business days after each event finishes.
                 </p>
                 {verifiedRailLabel && (
                   <p className="text-[11px] font-mono text-emerald-500">
