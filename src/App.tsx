@@ -14,18 +14,25 @@ import { CommunityPulse } from './components/marketplace/CommunityPulse';
 import { LegalPage } from './components/navigation/LegalPage';
 import { CookieConsentBanner } from './components/navigation/CookieConsentBanner';
 import { store } from './lib/store';
-import { supabase, isSupabaseConfigured, supabaseSignOut } from './lib/supabase';
-import { sanitizeText, clearAdminSessionToken } from './lib/security';
+import {
+  supabase,
+  isSupabaseConfigured,
+  supabaseSignOut,
+  fetchUserRoleFromSupabase,
+  recoverStripeOrderFromServer,
+  subscribeToMarketplaceEventsRealtime,
+  subscribeToCommunityPulseRealtime,
+} from './lib/supabase';
+import { sanitizeText, clearAdminSessionToken, normalizePlatformRole } from './lib/security';
 import {
   PlatformView,
   buildPathForView,
   parsePlatformLocation,
   applyDynamicDocumentSeo,
 } from './lib/seoRouting';
-import { Event, Ticket, AuthUser } from './types';
+import { Event, Order, Ticket, AuthUser } from './types';
 import { NexoraMapsProvider } from './components/maps/NexoraMapsProvider';
 import { NexoraVenueMap } from './components/maps/NexoraVenueMap';
-import { SearchIntelCard } from './components/maps/GroundedIntelligencePanel';
 import { 
   ShieldCheck, 
   Zap, 
@@ -74,12 +81,52 @@ const TRUSTED_COMPANIES = [
   'EatDrinkFestival',
 ];
 
+interface PendingStripeCheckoutSnapshot {
+  eventId: string;
+  event?: Event;
+  selectedItems: Array<{ tierId: string; quantity: number }>;
+  order: Order;
+  provider?: 'stripe_card';
+  methodLabel?: string;
+  gatewayReference?: string;
+  savedAt: number;
+}
+
+function readPendingStripeCheckoutSnapshot(): PendingStripeCheckoutSnapshot | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem('nexora_pending_stripe_checkout');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingStripeCheckoutSnapshot;
+    if (!parsed || !parsed.eventId || !Array.isArray(parsed.selectedItems) || parsed.selectedItems.length === 0) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const initialRoute = useMemo(() => {
     if (typeof window === 'undefined') {
       return { view: 'marketplace' as PlatformView, event: null, normalizedPath: '/' };
     }
     return parsePlatformLocation(window.location.pathname, window.location.search, store.getEvents(), false);
+  }, []);
+
+  const initialStripeRecovery = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    const sessionId = params.get('session_id')?.trim();
+    const orderRef = params.get('ref')?.trim();
+    if (!sessionId || !orderRef) return null;
+    const snapshot = readPendingStripeCheckoutSnapshot();
+    return {
+      sessionId,
+      orderRef,
+      snapshot: snapshot && snapshot.order?.orderReference === orderRef ? snapshot : null,
+    };
   }, []);
 
   // Navigation & View Routing: Landing page / Public Marketplace appears first unless deep-linked
@@ -180,11 +227,22 @@ export default function App() {
 
   // Modals & Deep-Linked Views
   const [inspectEvent, setInspectEvent] = useState<Event | null>(initialRoute.event);
-  const [checkoutEvent, setCheckoutEvent] = useState<Event | null>(null);
-  const [checkoutItems, setCheckoutItems] = useState<Array<{ tierId: string; quantity: number }>>([]);
+  const [checkoutEvent, setCheckoutEvent] = useState<Event | null>(() => {
+    if (initialStripeRecovery?.snapshot) {
+      return (
+        initialStripeRecovery.snapshot.event ||
+        store.getEventById(initialStripeRecovery.snapshot.eventId) ||
+        initialRoute.event
+      );
+    }
+    return initialRoute.view === 'checkout' ? initialRoute.event : null;
+  });
+  const [checkoutItems, setCheckoutItems] = useState<Array<{ tierId: string; quantity: number }>>(() => {
+    return initialStripeRecovery?.snapshot?.selectedItems || [];
+  });
+  const [stripeReturnRecoveryError, setStripeReturnRecoveryError] = useState<string | null>(null);
   const [isWalletOpen, setIsWalletOpen] = useState(false);
   const [isScannerOpen, setIsScannerOpen] = useState(false);
-  const [isAuthOpen, setIsAuthOpen] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(store.getCurrentUser());
 
@@ -199,15 +257,18 @@ export default function App() {
 
   // Sync state on updates
   const refreshData = () => {
-    setEvents(store.getEvents());
+    const latestEvents = store.getEvents();
+    setEvents(latestEvents);
     setTickets(store.getTickets());
+    setInspectEvent(prev => (prev ? latestEvents.find(e => e.id === prev.id) || prev : null));
   };
 
   // Canonicalize initial incoming URL & enable seamless browser Back/Forward navigation
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
-    if (!params.get('claimToken') && window.location.pathname !== initialRoute.normalizedPath) {
+    const hasStripeReturn = Boolean(params.get('session_id') && params.get('ref'));
+    if (!params.get('claimToken') && !hasStripeReturn && window.location.pathname !== initialRoute.normalizedPath) {
       window.history.replaceState(
         { view: initialRoute.view, eventId: initialRoute.event?.id || null },
         '',
@@ -242,7 +303,7 @@ export default function App() {
     }
 
     const params = new URLSearchParams(window.location.search);
-    if (params.get('claimToken')) return;
+    if (params.get('claimToken') || (params.get('session_id') && params.get('ref'))) return;
 
     const targetPath = buildPathForView(activeView, inspectEvent, checkoutEvent);
     if (window.location.pathname !== targetPath || window.location.search) {
@@ -256,6 +317,66 @@ export default function App() {
       );
     }
   }, [activeView, inspectEvent, checkoutEvent]);
+
+  // Recover Stripe Checkout session return (?session_id=...&ref=...) when returning in same tab or new tab
+  useEffect(() => {
+    if (!initialStripeRecovery || activeView !== 'checkout') return;
+    if (checkoutEvent && checkoutItems.length > 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const snapshot = initialStripeRecovery.snapshot;
+        let resolvedEventId = snapshot?.eventId || '';
+        let resolvedItems = snapshot?.selectedItems || [];
+
+        if (!resolvedEventId || resolvedItems.length === 0) {
+          const recovered = await recoverStripeOrderFromServer({
+            sessionId: initialStripeRecovery.sessionId,
+            orderReference: initialStripeRecovery.orderRef,
+          });
+          if (!recovered.recovered || !recovered.order) {
+            if (!cancelled) {
+              setStripeReturnRecoveryError(
+                recovered.error || 'Unable to recover your Stripe Checkout session.'
+              );
+            }
+            return;
+          }
+          store.registerOrderSnapshot(recovered.order);
+          resolvedEventId = recovered.eventId || recovered.order.eventId;
+          resolvedItems =
+            recovered.selectedItems && recovered.selectedItems.length > 0
+              ? recovered.selectedItems
+              : recovered.order.items.map((it) => ({ tierId: it.tierId, quantity: it.quantity }));
+        }
+
+        let matchedEvent =
+          events.find((e) => e.id === resolvedEventId) || store.getEventById(resolvedEventId) || null;
+        if (!matchedEvent) {
+          await store.hydrateCatalogFromSupabase();
+          matchedEvent = store.getEventById(resolvedEventId) || null;
+        }
+
+        if (!cancelled) {
+          if (matchedEvent && resolvedItems.length > 0) {
+            setCheckoutEvent(matchedEvent);
+            setCheckoutItems(resolvedItems);
+          } else {
+            setStripeReturnRecoveryError('Your payment session could not be matched to a live event.');
+          }
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          setStripeReturnRecoveryError(err?.message || 'Unable to verify Stripe Checkout return.');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [initialStripeRecovery, activeView, checkoutEvent, checkoutItems.length, events]);
 
   // Waitlist claim token listener & legacy ?event= fallback redirect
   useEffect(() => {
@@ -284,9 +405,24 @@ export default function App() {
     }
   }, [events]);
 
-  // Role Route Guards & Live Supabase Catalog + Auth State Synchronization:
+  // Role Route Guards & Live Supabase Catalog + Realtime Publishing + Auth State Synchronization:
   useEffect(() => {
-    if (!isSupabaseConfigured()) return;
+    const unsubscribeStore = store.subscribe(() => {
+      refreshData();
+    });
+
+    void store.hydrateCommunityHighlightsFromSupabase();
+
+    const expirySweepTimer = window.setInterval(() => {
+      store.pruneExpiredCommunityHighlights();
+    }, 60_000);
+
+    if (!isSupabaseConfigured()) {
+      return () => {
+        unsubscribeStore();
+        window.clearInterval(expirySweepTimer);
+      };
+    }
 
     void store.hydrateCatalogFromSupabase().then((loaded) => {
       if (loaded) setEvents(store.getEvents());
@@ -295,6 +431,30 @@ export default function App() {
     void store.hydrateOrdersAndTicketsFromSupabase(currentUser?.email).then((loaded) => {
       if (loaded) setTickets(store.getTickets());
     });
+
+    const unsubscribeRealtime = subscribeToMarketplaceEventsRealtime(() => {
+      void store.hydrateCatalogFromSupabase();
+    });
+
+    const unsubscribePulseRealtime = subscribeToCommunityPulseRealtime(() => {
+      void store.hydrateCommunityHighlightsFromSupabase();
+    });
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void store.hydrateCatalogFromSupabase();
+        void store.hydrateCommunityHighlightsFromSupabase();
+      }
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    const syncInterval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void store.hydrateCatalogFromSupabase();
+        void store.hydrateCommunityHighlightsFromSupabase();
+      }
+    }, 15_000);
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === 'SIGNED_OUT') {
@@ -305,31 +465,40 @@ export default function App() {
           if (loaded) setEvents(store.getEvents());
         });
       } else if (session?.user) {
-        const rawRole = session.user.user_metadata?.role;
-        const safeRole: AuthUser['role'] =
-          rawRole === 'organizer' || rawRole === 'admin' || rawRole === 'scanner'
-            ? rawRole
-            : 'attendee';
+        const initialRole = normalizePlatformRole(session.user.user_metadata?.role, 'attendee');
         const syncedUser: AuthUser = {
           id: session.user.id,
           name: sanitizeText(session.user.user_metadata?.full_name, 100) || (session.user.email || 'Member').split('@')[0],
           email: session.user.email || '',
-          role: safeRole,
+          role: initialRole,
           provider: 'supabase',
-          organizationId: safeRole === 'organizer' ? 'org-' + session.user.id.slice(0, 8) : undefined,
+          organizationId: initialRole === 'organizer' ? 'org-' + session.user.id.slice(0, 8) : undefined,
         };
         store.setCurrentUser(syncedUser);
         setCurrentUser(syncedUser);
         void (async () => {
-          if (safeRole !== 'attendee') {
-            const ensured = await store.ensureOrganizerProfileAsync(syncedUser);
+          const dbRole = await fetchUserRoleFromSupabase(session.user.id, initialRole);
+          const effectiveUser: AuthUser =
+            dbRole !== syncedUser.role
+              ? {
+                  ...syncedUser,
+                  role: dbRole,
+                  organizationId: dbRole === 'organizer' ? 'org-' + session.user.id.slice(0, 8) : undefined,
+                }
+              : syncedUser;
+          if (dbRole !== syncedUser.role) {
+            store.setCurrentUser(effectiveUser);
+            setCurrentUser(effectiveUser);
+          }
+          if (dbRole === 'organizer' || dbRole === 'admin') {
+            const ensured = await store.ensureOrganizerProfileAsync(effectiveUser);
             if (ensured) {
               setCurrentUser(store.getCurrentUser());
             }
           }
           const [catalogLoaded, ordersLoaded] = await Promise.all([
             store.hydrateCatalogFromSupabase(),
-            store.hydrateOrdersAndTicketsFromSupabase(syncedUser.email),
+            store.hydrateOrdersAndTicketsFromSupabase(effectiveUser.email),
           ]);
           if (catalogLoaded) setEvents(store.getEvents());
           if (ordersLoaded) setTickets(store.getTickets());
@@ -338,18 +507,28 @@ export default function App() {
     });
 
     return () => {
+      unsubscribeStore();
+      unsubscribeRealtime();
+      unsubscribePulseRealtime();
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.clearInterval(syncInterval);
+      window.clearInterval(expirySweepTimer);
       subscription.unsubscribe();
     };
   }, []);
 
   useEffect(() => {
-    if (currentUser?.role === 'attendee' || !currentUser) {
-      if (activeView === 'organizer') {
-        if (typeof window !== 'undefined') {
-          window.history.replaceState({ view: 'marketplace', eventId: null }, '', '/');
-        }
-        setActiveView('marketplace');
+    const role = currentUser?.role;
+    const canOpenOrganizer = role === 'organizer' || role === 'admin';
+    const canOpenScanner =
+      role === 'scanner' || role === 'gate_supervisor' || role === 'organizer' || role === 'admin';
+
+    if ((activeView === 'organizer' && !canOpenOrganizer) || (activeView === 'scanner' && !canOpenScanner)) {
+      if (typeof window !== 'undefined') {
+        window.history.replaceState({ view: 'marketplace', eventId: null }, '', '/');
       }
+      setActiveView('marketplace');
     }
   }, [currentUser, activeView]);
 
@@ -370,9 +549,16 @@ export default function App() {
     store.setSelectedCurrency(curr);
   };
 
+  // Live published public catalog
+  const publishedCatalogEvents = useMemo(() => {
+    return events.filter(
+      e => e.status === 'published' && (!e.visibility || e.visibility === 'public')
+    );
+  }, [events]);
+
   // Filtered Events
   const filteredEvents = useMemo(() => {
-    return events.filter(e => {
+    return publishedCatalogEvents.filter(e => {
       // Search query
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
@@ -401,10 +587,10 @@ export default function App() {
 
       return true;
     });
-  }, [events, searchQuery, selectedCity, selectedCategory, selectedFormat]);
+  }, [publishedCatalogEvents, searchQuery, selectedCity, selectedCategory, selectedFormat]);
 
   // Featured Hero Event
-  const featuredEvent = events.find(e => e.featured) || events[0];
+  const featuredEvent = publishedCatalogEvents.find(e => e.featured) || publishedCatalogEvents[0];
 
   const categories = [
     'All',
@@ -536,7 +722,8 @@ export default function App() {
             onLaunchScanner={() => setActiveView('scanner')}
             onOpenAuth={(mode) => {
               setAuthMode(mode || 'login');
-              setIsAuthOpen(true);
+              setActiveView('auth');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
           />
         )}
@@ -800,12 +987,12 @@ export default function App() {
                   }`}>
                     <Search className="w-7 h-7" />
                   </div>
-                  {events.length === 0 ? (
+                  {publishedCatalogEvents.length === 0 ? (
                     <>
                       <div className="space-y-1">
                         <h3 className="text-base font-bold">No live events published yet</h3>
                         <p className={`text-xs max-w-md mx-auto ${isDark ? 'text-white/60' : 'text-black/60'}`}>
-                          Events created in Organizer Studio or imported via Quicket Sync will appear here as soon as they are published.
+                          Events published by organizers appear here in real time.
                         </p>
                       </div>
                       {currentUser?.role !== 'attendee' && (
@@ -870,24 +1057,14 @@ export default function App() {
                 </div>
               )}
 
-              {/* Live Web Event Intelligence powered by Google Search */}
-              <div className="pt-4">
-                <SearchIntelCard
-                  initialQuery={searchQuery || (selectedCity !== 'All Cities' ? `upcoming concerts festivals conferences ${selectedCity}` : 'major music festivals tech conferences Africa 2026')}
-                  category="marketplace_pulse"
-                  title="Live Web Event Discovery (Google Search)"
-                  subtitle="Search real-time festival announcements, tour schedules, and venue updates from across the web."
-                  theme={theme}
-                />
-              </div>
-
             </section>
 
             {/* ========================================================= */}
             {/* COMMUNITY PULSE: MASONRY GRID OF ATTENDEE HIGHLIGHTS      */}
             {/* ========================================================= */}
             <CommunityPulse
-              events={events}
+              events={publishedCatalogEvents}
+              currentUser={currentUser}
               onSelectEvent={(e) => {
                 setInspectEvent(e);
                 setActiveView('event');
@@ -2153,6 +2330,32 @@ export default function App() {
           />
         )}
 
+        {activeView === 'checkout' && (!checkoutEvent || checkoutItems.length === 0) && (
+          <div className="max-w-xl mx-auto px-4 py-20 text-center space-y-4">
+            {stripeReturnRecoveryError ? (
+              <>
+                <p className="text-sm font-semibold text-red-500">{stripeReturnRecoveryError}</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    window.history.replaceState({ view: 'marketplace', eventId: null }, '', '/');
+                    setActiveView('marketplace');
+                  }}
+                  className={`px-5 py-2.5 rounded-xl text-xs font-bold cursor-pointer ${
+                    isDark ? 'bg-white text-black' : 'bg-black text-white'
+                  }`}
+                >
+                  Return to Marketplace
+                </button>
+              </>
+            ) : (
+              <p className="text-sm font-mono opacity-75">
+                Restoring your verified Stripe checkout session...
+              </p>
+            )}
+          </div>
+        )}
+
         {/* VIEW 7: ATTENDEE TICKET WALLET WEBPAGE */}
         {activeView === 'wallet' && (
           <TicketWalletPage
@@ -2190,6 +2393,8 @@ export default function App() {
                 setActiveView('admin');
               } else if (user.role === 'organizer') {
                 setActiveView('organizer');
+              } else if (user.role === 'scanner' || user.role === 'gate_supervisor') {
+                setActiveView('scanner');
               } else {
                 setActiveView('marketplace');
               }
@@ -2228,12 +2433,19 @@ export default function App() {
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
           onNavigatePortal={(portalView) => {
-            if (currentUser?.role === 'attendee' && (portalView === 'organizer' || portalView === 'scanner' || portalView === 'admin')) {
+            const role = currentUser?.role;
+            if (portalView === 'organizer' && role !== 'organizer' && role !== 'admin') {
               setActiveView('marketplace');
               return;
             }
-            if (currentUser?.role === 'organizer' && portalView === 'admin') {
-              setActiveView('organizer');
+            if (
+              portalView === 'scanner' &&
+              role !== 'scanner' &&
+              role !== 'gate_supervisor' &&
+              role !== 'organizer' &&
+              role !== 'admin'
+            ) {
+              setActiveView('marketplace');
               return;
             }
             setActiveView(portalView);

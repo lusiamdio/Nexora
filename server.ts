@@ -233,6 +233,12 @@ const privacyLimiter = createRateLimiter({
   message: 'Too many privacy preference updates. Please wait a moment.',
 });
 
+const communityPostLimiter = createRateLimiter({
+  windowMs: 10 * 60_000,
+  max: 25,
+  message: 'Too many community posts submitted. Please wait a few minutes.',
+});
+
 function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
   const cookies: Record<string, string> = {};
   if (!cookieHeader) return cookies;
@@ -2386,6 +2392,114 @@ app.post('/api/email/send-ticket', aiLimiter, async (req, res) => {
   });
 });
 
+app.post('/api/email/send-event-published', aiLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!verifySameOriginOrRequestedWith(req)) {
+    return res.status(403).json({ error: 'Cross-site request validation failed.' });
+  }
+
+  const organizerEmail =
+    typeof req.body?.organizerEmail === 'string' ? req.body.organizerEmail.trim().toLowerCase() : '';
+  const organizerName = sanitizeInputString(req.body?.organizerName, 100) || 'Organizer';
+  const eventTitle = sanitizeInputString(req.body?.eventTitle, 160);
+  const eventSlug = sanitizeInputString(req.body?.eventSlug, 160);
+  const eventDate = sanitizeInputString(req.body?.eventDate, 80);
+  const eventVenue = sanitizeInputString(req.body?.eventVenue, 160);
+  const tierCount = Number.isInteger(Number(req.body?.tierCount))
+    ? Math.max(1, Math.min(50, Number(req.body.tierCount)))
+    : 1;
+  const requestedProvider =
+    typeof req.body?.provider === 'string' ? req.body.provider.trim().toLowerCase() : 'auto';
+
+  if (!isValidEmailAddress(organizerEmail) || eventTitle.length < 2) {
+    return res.status(400).json({ error: 'Valid organizerEmail and eventTitle are required.' });
+  }
+
+  const publicBase = resolvePublicBaseUrl(req) || 'https://nexora.events';
+  const eventUrl = eventSlug ? `${publicBase}/events/${encodeURIComponent(eventSlug)}` : publicBase;
+
+  const zernioCfg = getZernioConfig();
+  const mailerLiteToken = process.env.MAILERLITE_API_TOKEN?.trim() || '';
+  const deliveries: Array<{ provider: string; ok: boolean; detail?: string }> = [];
+
+  if (zernioCfg && (requestedProvider === 'auto' || requestedProvider === 'zernio')) {
+    const zernioClient = getZernioClient(zernioCfg);
+    const accountId = await resolveZernioAccountId(zernioCfg);
+    if (zernioClient && accountId) {
+      try {
+        await zernioClient.email.sendEmailMessage({
+          body: {
+            accountId,
+            to: [{ email: organizerEmail, name: organizerName }],
+            subject: `Event Published Live on NEXORA — ${eventTitle}`,
+            text: `Hi ${organizerName},\n\nYour event "${eventTitle}" is now published and live in the NEXORA Marketplace with ${tierCount} ticket tier(s).\n${
+              eventDate ? `Date: ${eventDate}\n` : ''
+            }${eventVenue ? `Venue: ${eventVenue}\n` : ''}\nPublic Event Link: ${eventUrl}\n\nTicket buyers can now reserve free passes or purchase tickets in real time.`,
+            html: `<div style="font-family:sans-serif;line-height:1.5;color:#111"><h2>Your Event Is Live on NEXORA</h2><p>Hi ${escapeEmailHtml(organizerName)},</p><p><strong>${escapeEmailHtml(eventTitle)}</strong> is now published in real time to the NEXORA Marketplace with <strong>${tierCount}</strong> ticket tier(s).</p>${
+              eventDate ? `<p><strong>Date:</strong> ${escapeEmailHtml(eventDate)}</p>` : ''
+            }${eventVenue ? `<p><strong>Venue:</strong> ${escapeEmailHtml(eventVenue)}</p>` : ''}<p><a href="${escapeEmailHtml(eventUrl)}">View your live event page</a></p></div>`,
+          },
+          headers: {
+            'Idempotency-Key': crypto.randomUUID(),
+          },
+        });
+        deliveries.push({ provider: 'zernio', ok: true, detail: 'sent' });
+      } catch (err: any) {
+        const statusCode = typeof err?.statusCode === 'number' ? err.statusCode : 0;
+        deliveries.push({
+          provider: 'zernio',
+          ok: false,
+          detail: statusCode ? `status_${statusCode}` : 'network_error',
+        });
+      }
+    } else {
+      deliveries.push({ provider: 'zernio', ok: false, detail: 'missing_mailbox_account_id' });
+    }
+  }
+
+  if (
+    mailerLiteToken &&
+    (requestedProvider === 'mailerlite' ||
+      (requestedProvider === 'auto' && !deliveries.some((d) => d.ok)))
+  ) {
+    try {
+      const mlRes = await fetch(`${MAILERLITE_API_BASE}/subscribers`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${mailerLiteToken}`,
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          email: organizerEmail,
+          fields: {
+            name: organizerName,
+            last_published_event: eventTitle,
+          },
+        }),
+        signal: AbortSignal.timeout(8_000),
+      });
+      deliveries.push({
+        provider: 'mailerlite',
+        ok: mlRes.ok,
+        detail: mlRes.ok ? 'subscriber_synced' : `status_${mlRes.status}`,
+      });
+    } catch {
+      deliveries.push({ provider: 'mailerlite', ok: false, detail: 'network_error' });
+    }
+  }
+
+  const delivered = deliveries.some((d) => d.ok);
+  return res.status(200).json({
+    delivered,
+    providersConfigured: {
+      zernio: Boolean(zernioCfg),
+      mailerlite: Boolean(mailerLiteToken),
+    },
+    deliveries,
+  });
+});
+
 // -------------------------------------------------------------
 // 10B. Quicket Event & Ticketing API Server Gateway
 // -------------------------------------------------------------
@@ -3760,6 +3874,601 @@ app.post('/api/payments/verify', paymentEftLimiter, async (req, res) => {
   }
 });
 
+// Server-authoritative real-time order creation (supports both guest buyers and logged-in buyers)
+app.post('/api/orders/create', paymentEftLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!verifySameOriginOrRequestedWith(req)) {
+    return res.status(403).json({ error: 'Cross-site request validation failed.' });
+  }
+
+  const { url } = getActiveSupabaseEnv();
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!serviceRoleKey || !isSafeHttpsUrl(url)) {
+    return res.status(503).json({ error: 'Server-side Supabase order gateway is not configured.' });
+  }
+
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const eventId = typeof req.body?.eventId === 'string' ? req.body.eventId.trim() : '';
+  const requestedOrderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim() : '';
+  const requestedOrderRef = sanitizeInputString(req.body?.orderReference, 64);
+  const customerName = sanitizeInputString(req.body?.customerName, 120);
+  const customerEmail =
+    typeof req.body?.customerEmail === 'string' ? req.body.customerEmail.trim().toLowerCase() : '';
+  const customerPhone = sanitizeInputString(req.body?.customerPhone, 32) || null;
+  const rawPromoCode = sanitizeInputString(req.body?.promoCode, 40).toUpperCase();
+  const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+
+  if (!uuidPattern.test(eventId)) {
+    return res.status(400).json({ error: 'Valid eventId UUID is required.' });
+  }
+  if (!customerName || customerName.length < 2) {
+    return res.status(400).json({ error: 'Customer full name is required.' });
+  }
+  if (!isValidEmailAddress(customerEmail)) {
+    return res.status(400).json({ error: 'Valid customer email is required.' });
+  }
+  if (rawItems.length === 0 || rawItems.length > 20) {
+    return res.status(400).json({ error: 'Between 1 and 20 ticket line items are required.' });
+  }
+
+  const requestedItems: Array<{ tierId: string; quantity: number }> = [];
+  for (const item of rawItems) {
+    const tierId = typeof item?.tierId === 'string' ? item.tierId.trim() : '';
+    const quantity = Number(item?.quantity);
+    if (!uuidPattern.test(tierId) || !Number.isInteger(quantity) || quantity < 1 || quantity > 50) {
+      return res.status(400).json({ error: 'Each ticket item requires a valid tierId and quantity (1-50).' });
+    }
+    requestedItems.push({ tierId, quantity });
+  }
+
+  let verifiedCustomerId: string | null = null;
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    const jwtUser = await verifySupabaseUserJwt(authHeader.slice(7).trim());
+    if (jwtUser?.userId && uuidPattern.test(jwtUser.userId)) {
+      verifiedCustomerId = jwtUser.userId;
+    }
+  }
+
+  const serviceHeaders = {
+    apikey: serviceRoleKey,
+    Authorization: `Bearer ${serviceRoleKey}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    const evtRes = await fetch(
+      `${url}/rest/v1/events?id=eq.${encodeURIComponent(eventId)}&select=id,title,status,currency,organizer_id,ticket_tiers(*)`,
+      { headers: serviceHeaders, signal: AbortSignal.timeout(8_000) }
+    );
+    if (!evtRes.ok) {
+      return res.status(502).json({ error: 'Unable to load event inventory from database.' });
+    }
+    const evtRows = (await evtRes.json().catch(() => [])) as Array<Record<string, any>>;
+    const evt = Array.isArray(evtRows) ? evtRows[0] : null;
+    if (!evt?.id) {
+      return res.status(404).json({ error: 'Event record not found.' });
+    }
+    if (evt.status !== 'published') {
+      return res.status(400).json({ error: 'Tickets are only available for published events.' });
+    }
+
+    const tiers = Array.isArray(evt.ticket_tiers) ? evt.ticket_tiers : [];
+    const tierById = new Map<string, Record<string, any>>(
+      tiers.map((t: Record<string, any>) => [String(t.id), t])
+    );
+
+    let subtotalMinor = 0;
+    const computedItems: Array<{
+      tier_id: string;
+      tier_name: string;
+      quantity: number;
+      unit_price_minor: number;
+      total_price_minor: number;
+      currency: string;
+    }> = [];
+
+    for (const reqItem of requestedItems) {
+      const tier = tierById.get(reqItem.tierId);
+      if (!tier) {
+        return res.status(400).json({ error: 'Selected ticket tier does not belong to this event.' });
+      }
+      const capacity = Number(tier.capacity || 0);
+      const sold = Number(tier.sold_count || 0);
+      const reserved = Number(tier.reserved_count || 0);
+      const remaining = Math.max(0, capacity - sold - reserved);
+      const minPerOrder = Math.max(1, Number(tier.min_per_order || 1));
+      const maxPerOrder = Math.max(minPerOrder, Number(tier.max_per_order || 10));
+
+      if (reqItem.quantity < minPerOrder || reqItem.quantity > maxPerOrder) {
+        return res.status(400).json({
+          error: `Quantity for ${String(tier.name || 'ticket')} must be between ${minPerOrder} and ${maxPerOrder}.`,
+        });
+      }
+      if (remaining < reqItem.quantity) {
+        return res.status(409).json({
+          error: `Only ${remaining} ticket(s) remaining for ${String(tier.name || 'this tier')}.`,
+        });
+      }
+
+      const unitPriceMinor = Math.max(0, Math.round(Number(tier.price_minor || 0)));
+      const totalPriceMinor = unitPriceMinor * reqItem.quantity;
+      subtotalMinor += totalPriceMinor;
+
+      computedItems.push({
+        tier_id: String(tier.id),
+        tier_name: String(tier.name || 'General Admission'),
+        quantity: reqItem.quantity,
+        unit_price_minor: unitPriceMinor,
+        total_price_minor: totalPriceMinor,
+        currency: String(tier.currency || evt.currency || 'ZAR'),
+      });
+    }
+
+    let discountMinor = 0;
+    let appliedPromoCode: string | null = null;
+    if (rawPromoCode) {
+      const promoRes = await fetch(
+        `${url}/rest/v1/promo_codes?code=eq.${encodeURIComponent(rawPromoCode)}&active=eq.true&select=*`,
+        { headers: serviceHeaders, signal: AbortSignal.timeout(6_000) }
+      );
+      if (promoRes.ok) {
+        const promoRows = (await promoRes.json().catch(() => [])) as Array<Record<string, any>>;
+        const promo = Array.isArray(promoRows) ? promoRows[0] : null;
+        const nowMs = Date.now();
+        const validFromOk = !promo?.valid_from || Date.parse(String(promo.valid_from)) <= nowMs;
+        const validToOk = !promo?.valid_to || Date.parse(String(promo.valid_to)) >= nowMs;
+        const usesOk = promo && Number(promo.times_used || 0) < Number(promo.max_uses || 0);
+        const eventMatch = !promo?.event_id || String(promo.event_id) === eventId;
+        if (promo && validFromOk && validToOk && usesOk && eventMatch) {
+          const pct = Math.max(0, Math.min(100, Number(promo.discount_percentage || 0)));
+          discountMinor = Math.round((subtotalMinor * pct) / 100);
+          appliedPromoCode = String(promo.code);
+        }
+      }
+    }
+
+    const netSubtotal = Math.max(0, subtotalMinor - discountMinor);
+    const feeMinor = netSubtotal > 0 ? Math.round(netSubtotal * 0.035) : 0;
+    const totalMinor = Math.max(0, netSubtotal + feeMinor);
+
+    if (totalMinor > 0) {
+      const gateRes = await fetch(`${url}/rest/v1/rpc/can_organizer_receive_payment`, {
+        method: 'POST',
+        headers: serviceHeaders,
+        body: JSON.stringify({ p_event_id: eventId, p_total_minor: totalMinor }),
+        signal: AbortSignal.timeout(6_000),
+      });
+      if (gateRes.ok) {
+        const gateData = (await gateRes.json().catch(() => null)) as { allowed?: boolean; reason?: string } | null;
+        if (gateData && gateData.allowed === false) {
+          return res.status(400).json({
+            error:
+              gateData.reason ||
+              'Organizer must add and confirm settlement bank account details before paid ticket sales.',
+          });
+        }
+      }
+    }
+
+    const orderUuid = uuidPattern.test(requestedOrderId) ? requestedOrderId : crypto.randomUUID();
+    const orderReference =
+      /^[A-Za-z0-9_-]{6,48}$/.test(requestedOrderRef)
+        ? requestedOrderRef
+        : `NX-${Math.floor(100000 + Math.random() * 900000)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const transactionReference = `TXN-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+
+    const orderInsertRes = await fetch(`${url}/rest/v1/orders`, {
+      method: 'POST',
+      headers: {
+        ...serviceHeaders,
+        Prefer: 'return=representation',
+      },
+      body: JSON.stringify([
+        {
+          id: orderUuid,
+          order_reference: orderReference,
+          customer_id: verifiedCustomerId,
+          customer_name: customerName,
+          customer_email: customerEmail,
+          customer_phone: customerPhone,
+          event_id: eventId,
+          event_title: String(evt.title || 'NEXORA Event'),
+          subtotal_minor: subtotalMinor,
+          fee_minor: feeMinor,
+          discount_minor: discountMinor,
+          tax_minor: 0,
+          total_minor: totalMinor,
+          currency: String(evt.currency || 'ZAR'),
+          payment_status: 'created',
+          payment_method: totalMinor === 0 ? 'Complimentary Admission' : 'pending',
+          payment_provider: 'stripe_card',
+          payment_rail: totalMinor === 0 ? 'free' : 'card',
+          transaction_reference: transactionReference,
+          promo_code_applied: appliedPromoCode,
+          expires_at: expiresAt,
+        },
+      ]),
+      signal: AbortSignal.timeout(8_000),
+    });
+
+    if (!orderInsertRes.ok) {
+      const errBody = await orderInsertRes.json().catch(() => ({} as { message?: string }));
+      return res.status(400).json({ error: errBody?.message || 'Unable to create order in database.' });
+    }
+
+    const orderRows = (await orderInsertRes.json().catch(() => [])) as Array<Record<string, any>>;
+    const createdOrder = Array.isArray(orderRows) ? orderRows[0] : null;
+
+    const itemPayload = computedItems.map((it) => ({
+      order_id: orderUuid,
+      ...it,
+    }));
+    const itemsRes = await fetch(`${url}/rest/v1/order_items`, {
+      method: 'POST',
+      headers: serviceHeaders,
+      body: JSON.stringify(itemPayload),
+      signal: AbortSignal.timeout(8_000),
+    });
+
+    if (!itemsRes.ok) {
+      await fetch(`${url}/rest/v1/orders?id=eq.${encodeURIComponent(orderUuid)}`, {
+        method: 'DELETE',
+        headers: serviceHeaders,
+        signal: AbortSignal.timeout(5_000),
+      }).catch(() => {});
+      return res.status(400).json({ error: 'Unable to record order line items in database.' });
+    }
+
+    return res.status(201).json({
+      synced: true,
+      supabaseOrderId: orderUuid,
+      order: createdOrder,
+      items: itemPayload,
+    });
+  } catch (err: any) {
+    console.error('Server order create error:', err?.message || err);
+    return res.status(502).json({ error: 'Unable to communicate with order database.' });
+  }
+});
+
+// Server-authoritative real-time order finalization (free instant pass minting OR Stripe-verified paid capture)
+app.post('/api/orders/finalize', paymentEftLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!verifySameOriginOrRequestedWith(req)) {
+    return res.status(403).json({ error: 'Cross-site request validation failed.' });
+  }
+
+  const { url } = getActiveSupabaseEnv();
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!serviceRoleKey || !isSafeHttpsUrl(url)) {
+    return res.status(503).json({ error: 'Server-side Supabase order gateway is not configured.' });
+  }
+
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim() : '';
+  const paymentMethod = sanitizeInputString(req.body?.paymentMethod, 120) || 'Complimentary Admission';
+  const gatewayReference = sanitizeInputString(req.body?.gatewayReference, 140);
+  const rawCustomAnswers = req.body?.customAnswers;
+
+  if (!uuidPattern.test(orderId)) {
+    return res.status(400).json({ error: 'Valid orderId UUID is required.' });
+  }
+
+  const serviceHeaders = {
+    apikey: serviceRoleKey,
+    Authorization: `Bearer ${serviceRoleKey}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    const ordRes = await fetch(
+      `${url}/rest/v1/orders?id=eq.${encodeURIComponent(orderId)}&select=*,order_items(*)`,
+      { headers: serviceHeaders, signal: AbortSignal.timeout(8_000) }
+    );
+    if (!ordRes.ok) {
+      return res.status(502).json({ error: 'Unable to read order record from database.' });
+    }
+    const ordRows = (await ordRes.json().catch(() => [])) as Array<Record<string, any>>;
+    const existingOrder = Array.isArray(ordRows) ? ordRows[0] : null;
+    if (!existingOrder?.id) {
+      return res.status(404).json({ error: 'Order record not found.' });
+    }
+
+    if (existingOrder.payment_status === 'succeeded') {
+      const tktRes = await fetch(
+        `${url}/rest/v1/tickets?order_id=eq.${encodeURIComponent(orderId)}&select=*,events(title,start_date,venue_name,venue_city),ticket_tiers(name)`,
+        { headers: serviceHeaders, signal: AbortSignal.timeout(8_000) }
+      );
+      const tktRows = tktRes.ok ? ((await tktRes.json().catch(() => [])) as Array<Record<string, any>>) : [];
+      return res.json({
+        synced: true,
+        order: existingOrder,
+        tickets: tktRows,
+      });
+    }
+
+    const totalMinor = Math.max(0, Number(existingOrder.total_minor || 0));
+    const orderCurrency = String(existingOrder.currency || 'ZAR').toUpperCase();
+    const orderRef = String(existingOrder.order_reference || '');
+    let verifiedStripeSessionId = '';
+    let verifiedPaymentIntentId = '';
+
+    if (totalMinor > 0) {
+      const memSession = paymentSessionRegistry.get(orderRef);
+      let paidVerified = Boolean(memSession?.status === 'verified' && memSession.amountMinor >= totalMinor);
+      if (paidVerified && memSession) {
+        verifiedStripeSessionId = memSession.stripeSessionId || '';
+        verifiedPaymentIntentId = memSession.gatewayReference || '';
+      }
+
+      if (!paidVerified) {
+        const candidateSessionId =
+          (gatewayReference.startsWith('cs_') ? gatewayReference : '') ||
+          memSession?.stripeSessionId ||
+          String(existingOrder.stripe_session_id || '');
+
+        if (!candidateSessionId.startsWith('cs_')) {
+          return res.status(402).json({
+            error: 'Stripe checkout payment has not been verified for this order yet.',
+          });
+        }
+
+        const caps = await getLivePaymentGatewayCapabilities();
+        if (!caps.providers.stripe_card || !caps.activeStripeKey) {
+          return res.status(503).json({ error: 'Stripe payment gateway is not configured.' });
+        }
+
+        const stripeRes = await fetch(
+          `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(candidateSessionId)}`,
+          {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${caps.activeStripeKey}`, Accept: 'application/json' },
+            signal: AbortSignal.timeout(10_000),
+          }
+        );
+        const stripeJson = (await stripeRes.json().catch(() => ({}))) as {
+          payment_status?: string;
+          amount_total?: number;
+          currency?: string;
+          payment_intent?: string;
+          client_reference_id?: string;
+          metadata?: { orderReference?: string; orderId?: string };
+        };
+
+        const refMatches =
+          stripeJson.client_reference_id === orderRef ||
+          stripeJson.metadata?.orderReference === orderRef ||
+          stripeJson.metadata?.orderId === orderId;
+
+        const paidOk =
+          stripeRes.ok &&
+          refMatches &&
+          stripeJson.payment_status === 'paid' &&
+          Number(stripeJson.amount_total || 0) >= totalMinor &&
+          (stripeJson.currency || '').toUpperCase() === orderCurrency;
+
+        if (!paidOk) {
+          return res.status(402).json({
+            error: 'Stripe has not confirmed payment completion for this order.',
+          });
+        }
+
+        verifiedStripeSessionId = candidateSessionId;
+        verifiedPaymentIntentId = String(stripeJson.payment_intent || candidateSessionId);
+        if (memSession) {
+          memSession.status = 'verified';
+          memSession.gatewayReference = verifiedPaymentIntentId;
+          memSession.verifiedAt = new Date().toISOString();
+          recordPaymentSession(memSession);
+        }
+      }
+    }
+
+    const rpcRes = await fetch(`${url}/rest/v1/rpc/finalize_order_payment`, {
+      method: 'POST',
+      headers: serviceHeaders,
+      body: JSON.stringify({
+        p_order_id: orderId,
+        p_payment_provider: 'stripe_card',
+        p_payment_method: paymentMethod,
+        p_payment_rail: totalMinor === 0 ? 'free' : 'card',
+        p_mobile_money_channel: null,
+      }),
+      signal: AbortSignal.timeout(12_000),
+    });
+
+    if (!rpcRes.ok) {
+      const rpcErr = await rpcRes.json().catch(() => ({} as { message?: string }));
+      return res.status(400).json({ error: rpcErr?.message || 'Unable to finalize order in database.' });
+    }
+
+    const rpcData = (await rpcRes.json().catch(() => null)) as {
+      success?: boolean;
+      error?: string;
+      order?: Record<string, any>;
+      tickets?: Array<Record<string, any>>;
+    } | null;
+
+    if (!rpcData || rpcData.success === false) {
+      return res.status(400).json({ error: rpcData?.error || 'Order payment finalization declined.' });
+    }
+
+    if (verifiedStripeSessionId || verifiedPaymentIntentId) {
+      await fetch(`${url}/rest/v1/orders?id=eq.${encodeURIComponent(orderId)}`, {
+        method: 'PATCH',
+        headers: { ...serviceHeaders, Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          ...(verifiedStripeSessionId ? { stripe_session_id: verifiedStripeSessionId } : {}),
+          ...(verifiedPaymentIntentId ? { stripe_payment_intent_id: verifiedPaymentIntentId } : {}),
+        }),
+        signal: AbortSignal.timeout(5_000),
+      }).catch(() => {});
+    }
+
+    if (rawCustomAnswers && typeof rawCustomAnswers === 'object' && !Array.isArray(rawCustomAnswers)) {
+      const safeCustomAnswers = Object.fromEntries(
+        Object.entries(rawCustomAnswers as Record<string, unknown>)
+          .slice(0, 20)
+          .map(([k, v]) => [sanitizeInputString(k, 80), sanitizeInputString(v, 300)])
+      );
+      if (Object.keys(safeCustomAnswers).length > 0) {
+        await fetch(`${url}/rest/v1/tickets?order_id=eq.${encodeURIComponent(orderId)}`, {
+          method: 'PATCH',
+          headers: { ...serviceHeaders, Prefer: 'return=minimal' },
+          body: JSON.stringify({ custom_answers: safeCustomAnswers }),
+          signal: AbortSignal.timeout(5_000),
+        }).catch(() => {});
+      }
+    }
+
+    const [freshOrderRes, freshTicketsRes] = await Promise.all([
+      fetch(`${url}/rest/v1/orders?id=eq.${encodeURIComponent(orderId)}&select=*,order_items(*)`, {
+        headers: serviceHeaders,
+        signal: AbortSignal.timeout(6_000),
+      }),
+      fetch(
+        `${url}/rest/v1/tickets?order_id=eq.${encodeURIComponent(orderId)}&select=*,events(title,start_date,venue_name,venue_city),ticket_tiers(name)`,
+        { headers: serviceHeaders, signal: AbortSignal.timeout(6_000) }
+      ),
+    ]);
+
+    const freshOrderRows = freshOrderRes.ok ? ((await freshOrderRes.json().catch(() => [])) as Array<Record<string, any>>) : [];
+    const freshTicketRows = freshTicketsRes.ok ? ((await freshTicketsRes.json().catch(() => [])) as Array<Record<string, any>>) : [];
+
+    return res.json({
+      synced: true,
+      order: freshOrderRows[0] || rpcData.order || existingOrder,
+      tickets: freshTicketRows.length > 0 ? freshTicketRows : rpcData.tickets || [],
+    });
+  } catch (err: any) {
+    console.error('Server order finalize error:', err?.message || err);
+    return res.status(502).json({ error: 'Unable to finalize ticket order with database.' });
+  }
+});
+
+// Recover and verify a Stripe Checkout return URL (?session_id=...&ref=...) across reloads or redirect tabs
+app.post('/api/orders/recover-stripe-return', paymentEftLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!verifySameOriginOrRequestedWith(req)) {
+    return res.status(403).json({ error: 'Cross-site request validation failed.' });
+  }
+
+  const sessionId = sanitizeInputString(req.body?.sessionId, 200);
+  const orderReference = sanitizeInputString(req.body?.orderReference, 64);
+
+  if (!/^cs_[A-Za-z0-9_]{8,200}$/.test(sessionId)) {
+    return res.status(400).json({ error: 'Valid Stripe checkout sessionId is required.' });
+  }
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(orderReference)) {
+    return res.status(400).json({ error: 'Valid orderReference is required.' });
+  }
+
+  const caps = await getLivePaymentGatewayCapabilities();
+  if (!caps.providers.stripe_card || !caps.activeStripeKey) {
+    return res.status(503).json({ error: 'Stripe payment gateway is not configured.' });
+  }
+
+  const { url } = getActiveSupabaseEnv();
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!serviceRoleKey || !isSafeHttpsUrl(url)) {
+    return res.status(503).json({ error: 'Server-side Supabase order gateway is not configured.' });
+  }
+
+  try {
+    const stripeRes = await fetch(
+      `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${caps.activeStripeKey}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(10_000),
+      }
+    );
+    const stripeJson = (await stripeRes.json().catch(() => ({}))) as {
+      payment_status?: string;
+      status?: string;
+      amount_total?: number;
+      currency?: string;
+      payment_intent?: string;
+      client_reference_id?: string;
+      metadata?: { orderReference?: string; orderId?: string };
+    };
+
+    if (!stripeRes.ok) {
+      return res.status(404).json({ error: 'Stripe checkout session not found.' });
+    }
+
+    const refMatches =
+      stripeJson.client_reference_id === orderReference ||
+      stripeJson.metadata?.orderReference === orderReference;
+
+    if (!refMatches) {
+      return res.status(403).json({ error: 'Stripe session does not match order reference.' });
+    }
+
+    const serviceHeaders = {
+      apikey: serviceRoleKey,
+      Authorization: `Bearer ${serviceRoleKey}`,
+    };
+
+    const ordRes = await fetch(
+      `${url}/rest/v1/orders?order_reference=eq.${encodeURIComponent(orderReference)}&select=*,order_items(*)&limit=1`,
+      { headers: serviceHeaders, signal: AbortSignal.timeout(8_000) }
+    );
+    if (!ordRes.ok) {
+      return res.status(502).json({ error: 'Unable to load order record from database.' });
+    }
+    const ordRows = (await ordRes.json().catch(() => [])) as Array<Record<string, any>>;
+    const existingOrder = Array.isArray(ordRows) ? ordRows[0] : null;
+    if (!existingOrder?.id) {
+      return res.status(404).json({ error: 'Matching order record not found.' });
+    }
+
+    const orderItems = Array.isArray(existingOrder.order_items) ? existingOrder.order_items : [];
+    const selectedItems = orderItems.map((it: Record<string, any>) => ({
+      tierId: String(it.tier_id || ''),
+      quantity: Math.max(1, Number(it.quantity || 1)),
+    }));
+
+    const verifiedPaid =
+      stripeJson.payment_status === 'paid' &&
+      Number(stripeJson.amount_total || 0) >= Math.max(0, Number(existingOrder.total_minor || 0)) &&
+      (stripeJson.currency || '').toUpperCase() === String(existingOrder.currency || 'ZAR').toUpperCase();
+
+    if (verifiedPaid) {
+      recordPaymentSession({
+        orderReference,
+        orderId: String(existingOrder.id || ''),
+        provider: 'stripe_card',
+        amountMinor: Math.max(0, Number(existingOrder.total_minor || 0)),
+        currency: String(existingOrder.currency || 'ZAR').toUpperCase(),
+        email: String(existingOrder.customer_email || ''),
+        externalRef: String(existingOrder.transaction_reference || sessionId),
+        stripeSessionId: sessionId,
+        gatewayReference: String(stripeJson.payment_intent || sessionId),
+        status: 'verified',
+        createdAt: new Date().toISOString(),
+        verifiedAt: new Date().toISOString(),
+      });
+    }
+
+    return res.json({
+      recovered: true,
+      paid: verifiedPaid,
+      paymentStatus: stripeJson.payment_status || 'unpaid',
+      sessionId,
+      paymentIntentId: stripeJson.payment_intent || sessionId,
+      eventId: String(existingOrder.event_id || ''),
+      selectedItems,
+      order: existingOrder,
+    });
+  } catch (err: any) {
+    console.error('Stripe return recovery error:', err?.message || err);
+    return res.status(502).json({ error: 'Unable to verify Stripe return session.' });
+  }
+});
+
 // Cryptographic Payment Webhook (Stripe)
 app.post('/api/webhooks/stripe', async (req: Request & { rawBody?: Buffer }, res) => {
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim();
@@ -4470,6 +5179,323 @@ app.post('/api/payouts/disburse', paymentEftLimiter, async (req, res) => {
   } catch (err: any) {
     console.error('Payout transfer error:', err?.message || err);
     return res.status(502).json({ error: 'Unable to complete bank EFT transfer request with payment gateway.' });
+  }
+});
+
+// -------------------------------------------------------------
+// 9B. Community Pulse Live Dispatches (7-Day Auto-Expiry)
+// -------------------------------------------------------------
+const COMMUNITY_POST_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function isSafeCommunityImage(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 210_000) return false;
+  if (isSafeHttpsUrl(trimmed)) return true;
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function formatCommunityRelativeTime(createdAtIso: string): string {
+  const createdMs = new Date(createdAtIso).getTime();
+  if (!Number.isFinite(createdMs)) return 'Just now';
+  const diffSec = Math.max(0, Math.floor((Date.now() - createdMs) / 1000));
+  if (diffSec < 60) return 'Just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  const days = Math.floor(diffSec / 86400);
+  return `${days}d ago`;
+}
+
+function mapSupabaseCommunityHighlightRow(row: Record<string, any>) {
+  const createdAt = row.created_at || new Date().toISOString();
+  const createdMs = new Date(createdAt).getTime();
+  const expiresAt =
+    row.expires_at ||
+    new Date((Number.isFinite(createdMs) ? createdMs : Date.now()) + COMMUNITY_POST_TTL_MS).toISOString();
+
+  return {
+    id: String(row.id),
+    eventId: row.event_id ? String(row.event_id) : undefined,
+    eventTitle: String(row.event_title || 'Nexora Live Experience'),
+    authorName: String(row.author_name || 'Community Member'),
+    authorHandle: String(row.author_handle || '@nexoraguest'),
+    authorAvatar: typeof row.author_avatar === 'string' ? row.author_avatar : '',
+    roleBadge: String(row.role_badge || 'Attendee'),
+    platform: (['instagram', 'x', 'tiktok'].includes(row.platform) ? row.platform : 'instagram') as
+      | 'instagram'
+      | 'x'
+      | 'tiktok',
+    imageUrl: String(row.image_url || ''),
+    aspectRatio: (['square', 'portrait', 'tall'].includes(row.aspect_ratio) ? row.aspect_ratio : 'portrait') as
+      | 'square'
+      | 'portrait'
+      | 'tall',
+    quote: String(row.quote || ''),
+    rating: Number.isFinite(Number(row.rating)) ? Math.min(5, Math.max(1, Number(row.rating))) : 5,
+    likesCount: Number.isFinite(Number(row.likes_count)) ? Math.max(0, Number(row.likes_count)) : 0,
+    timestamp: formatCommunityRelativeTime(createdAt),
+    city: String(row.city || 'Cape Town'),
+    createdAt,
+    expiresAt,
+  };
+}
+
+function getSupabaseCommunityCredentials(): { url: string; key: string } | null {
+  const { url, anonKey } = getActiveSupabaseEnv();
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '';
+  const key = serviceRoleKey || anonKey;
+  if (!key || key.includes('YOUR_SUPABASE') || !isSafeHttpsUrl(url)) {
+    return null;
+  }
+  return { url, key };
+}
+
+async function purgeExpiredCommunityHighlightsInSupabase(url: string, serviceKey: string): Promise<void> {
+  const cutoffIso = new Date(Date.now() - COMMUNITY_POST_TTL_MS).toISOString();
+  await fetch(
+    `${url}/rest/v1/community_highlights?created_at=lt.${encodeURIComponent(cutoffIso)}`,
+    {
+      method: 'DELETE',
+      headers: {
+        apikey: serviceKey,
+        Authorization: `Bearer ${serviceKey}`,
+        Prefer: 'return=minimal',
+      },
+      signal: AbortSignal.timeout(4000),
+    }
+  ).catch(() => {});
+}
+
+app.get('/api/community/highlights', apiGeneralLimiter, async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const creds = getSupabaseCommunityCredentials();
+  if (!creds) {
+    return res.json({ highlights: [], storage: 'local_only' });
+  }
+
+  try {
+    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+    if (serviceRoleKey) {
+      await purgeExpiredCommunityHighlightsInSupabase(creds.url, serviceRoleKey);
+    }
+
+    const cutoffIso = new Date(Date.now() - COMMUNITY_POST_TTL_MS).toISOString();
+    const queryUrl =
+      `${creds.url}/rest/v1/community_highlights` +
+      `?created_at=gte.${encodeURIComponent(cutoffIso)}` +
+      `&order=created_at.desc&limit=100`;
+
+    const sbRes = await fetch(queryUrl, {
+      headers: {
+        apikey: creds.key,
+        Authorization: `Bearer ${creds.key}`,
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+
+    if (!sbRes.ok) {
+      return res.json({ highlights: [], storage: 'degraded' });
+    }
+
+    const rows = (await sbRes.json()) as Record<string, any>[];
+    const nowMs = Date.now();
+    const highlights = Array.isArray(rows)
+      ? rows
+          .map(mapSupabaseCommunityHighlightRow)
+          .filter((item) => new Date(item.expiresAt).getTime() > nowMs)
+      : [];
+
+    return res.json({ highlights, storage: 'supabase' });
+  } catch {
+    return res.json({ highlights: [], storage: 'degraded' });
+  }
+});
+
+app.post('/api/community/highlights', communityPostLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!verifySameOriginOrRequestedWith(req)) {
+    return res.status(403).json({ error: 'Cross-site request validation failed.' });
+  }
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const authorName = sanitizeInputString(body.authorName, 80);
+  const rawHandle = sanitizeInputString(body.authorHandle, 50).replace(/\s+/g, '');
+  const normalizedHandle = rawHandle
+    ? rawHandle.startsWith('@')
+      ? rawHandle
+      : `@${rawHandle}`
+    : '';
+  const platform =
+    body.platform === 'instagram' || body.platform === 'x' || body.platform === 'tiktok'
+      ? body.platform
+      : 'instagram';
+  const quote = sanitizeInputString(body.quote, 500);
+  const city = sanitizeInputString(body.city, 80) || 'Cape Town';
+  const roleBadge = sanitizeInputString(body.roleBadge, 50) || 'Attendee';
+  const eventTitle = sanitizeInputString(body.eventTitle, 140) || 'Nexora Live Experience';
+  const rawEventId = sanitizeInputString(body.eventId, 64);
+  const eventId = /^[0-9a-f-]{36}$/i.test(rawEventId) ? rawEventId : null;
+  const aspectRatio =
+    body.aspectRatio === 'square' || body.aspectRatio === 'portrait' || body.aspectRatio === 'tall'
+      ? body.aspectRatio
+      : 'portrait';
+  const ratingRaw = Number(body.rating);
+  const rating = Number.isFinite(ratingRaw) ? Math.min(5, Math.max(1, Math.round(ratingRaw))) : 5;
+  const imageUrl = typeof body.imageUrl === 'string' ? body.imageUrl.trim() : '';
+  const authorAvatar =
+    typeof body.authorAvatar === 'string' && isSafeCommunityImage(body.authorAvatar)
+      ? body.authorAvatar.trim()
+      : '';
+
+  if (authorName.length < 2) {
+    return res.status(400).json({ error: 'Please enter your name (at least 2 characters).' });
+  }
+  if (!/^@[a-zA-Z0-9_.-]{2,40}$/.test(normalizedHandle)) {
+    return res.status(400).json({ error: 'Please enter a valid social media handle (e.g. @yourhandle).' });
+  }
+  if (quote.length < 5) {
+    return res.status(400).json({ error: 'Please add a short comment about your experience (min 5 characters).' });
+  }
+  if (!isSafeCommunityImage(imageUrl)) {
+    return res.status(400).json({
+      error: 'Please upload a JPEG/PNG/WebP photo (under 180KB) or provide a valid HTTPS image URL.',
+    });
+  }
+
+  const now = new Date();
+  const createdAt = now.toISOString();
+  const expiresAt = new Date(now.getTime() + COMMUNITY_POST_TTL_MS).toISOString();
+
+  const { url } = getActiveSupabaseEnv();
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+
+  if (serviceRoleKey && isSafeHttpsUrl(url)) {
+    try {
+      await purgeExpiredCommunityHighlightsInSupabase(url, serviceRoleKey);
+
+      const insertPayload: Record<string, any> = {
+        event_id: eventId,
+        event_title: eventTitle,
+        author_name: authorName,
+        author_handle: normalizedHandle,
+        author_avatar: authorAvatar,
+        role_badge: roleBadge,
+        platform,
+        image_url: imageUrl,
+        aspect_ratio: aspectRatio,
+        quote,
+        rating,
+        likes_count: 0,
+        city,
+        created_at: createdAt,
+      };
+
+      const sbRes = await fetch(`${url}/rest/v1/community_highlights`, {
+        method: 'POST',
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+          'Content-Type': 'application/json',
+          Prefer: 'return=representation',
+        },
+        body: JSON.stringify([insertPayload]),
+        signal: AbortSignal.timeout(6000),
+      });
+
+      if (sbRes.ok) {
+        const rows = (await sbRes.json()) as Record<string, any>[];
+        if (Array.isArray(rows) && rows[0]) {
+          return res.status(201).json({
+            highlight: mapSupabaseCommunityHighlightRow(rows[0]),
+            storage: 'supabase',
+          });
+        }
+      } else {
+        const errText = await sbRes.text().catch(() => '');
+        console.warn('Supabase community_highlights insert failed:', sbRes.status, errText);
+      }
+    } catch (err: any) {
+      console.warn('Community highlight Supabase sync error:', err?.message || err);
+    }
+  }
+
+  return res.status(201).json({
+    highlight: {
+      id: crypto.randomUUID(),
+      eventId: eventId || undefined,
+      eventTitle,
+      authorName,
+      authorHandle: normalizedHandle,
+      authorAvatar,
+      roleBadge,
+      platform,
+      imageUrl,
+      aspectRatio,
+      quote,
+      rating,
+      likesCount: 0,
+      timestamp: 'Just now',
+      city,
+      createdAt,
+      expiresAt,
+    },
+    storage: 'local_only',
+  });
+});
+
+app.post('/api/community/highlights/:id/like', apiGeneralLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!verifySameOriginOrRequestedWith(req)) {
+    return res.status(403).json({ error: 'Cross-site request validation failed.' });
+  }
+
+  const id = sanitizeInputString(req.params.id, 64);
+  if (!/^[0-9a-f-]{36}$/i.test(id)) {
+    return res.status(400).json({ error: 'Invalid post identifier.' });
+  }
+
+  const delta = req.body?.delta === -1 ? -1 : 1;
+  const { url } = getActiveSupabaseEnv();
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+
+  if (!serviceRoleKey || !isSafeHttpsUrl(url)) {
+    return res.json({ updated: false });
+  }
+
+  try {
+    const getRes = await fetch(
+      `${url}/rest/v1/community_highlights?id=eq.${encodeURIComponent(id)}&select=id,likes_count`,
+      {
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+        },
+        signal: AbortSignal.timeout(4000),
+      }
+    );
+    if (!getRes.ok) return res.json({ updated: false });
+    const rows = (await getRes.json()) as Array<{ id: string; likes_count?: number }>;
+    if (!Array.isArray(rows) || !rows[0]) {
+      return res.status(404).json({ error: 'Community post not found or expired.' });
+    }
+    const nextLikes = Math.max(0, Number(rows[0].likes_count || 0) + delta);
+    const patchRes = await fetch(`${url}/rest/v1/community_highlights?id=eq.${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: {
+        apikey: serviceRoleKey,
+        Authorization: `Bearer ${serviceRoleKey}`,
+        'Content-Type': 'application/json',
+        Prefer: 'return=minimal',
+      },
+      body: JSON.stringify({ likes_count: nextLikes }),
+      signal: AbortSignal.timeout(4000),
+    });
+    return res.json({ updated: patchRes.ok, likesCount: nextLikes });
+  } catch {
+    return res.json({ updated: false });
   }
 });
 

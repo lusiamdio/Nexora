@@ -10,7 +10,7 @@ import type {
   Ticket,
   TicketTier,
 } from '../types';
-import { isSafeHttpsUrl, safeJsonParse, sanitizeSelfSignupRole } from './security';
+import { isSafeHttpsUrl, normalizePlatformRole, PlatformRole, safeJsonParse, sanitizeSelfSignupRole } from './security';
 
 // Retrieve credentials with priority:
 // 1. Runtime rotated keys from sessionStorage/localStorage (if Super Admin rotated them in-session)
@@ -869,6 +869,79 @@ export function subscribeToOrganizerEftRealtime(
 }
 
 /**
+ * Subscribes to real-time Postgres changes on public.events and public.ticket_tiers
+ * so all marketplace visitors and portals receive newly published events and inventory updates live.
+ */
+export function subscribeToMarketplaceEventsRealtime(
+  onCatalogChange: () => void
+): () => void {
+  if (!isSupabaseConfigured()) {
+    return () => {};
+  }
+
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  const triggerDebounced = () => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      onCatalogChange();
+    }, 200);
+  };
+
+  const channel = supabase
+    .channel('nexora-marketplace-events-live')
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'events' },
+      triggerDebounced
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'ticket_tiers' },
+      triggerDebounced
+    )
+    .subscribe();
+
+  return () => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    supabase.removeChannel(channel).catch(() => {});
+  };
+}
+
+/**
+ * Subscribes to real-time Postgres changes on public.community_highlights
+ * so newly shared attendee photos/comments and automatic 7-day cleanups sync live.
+ */
+export function subscribeToCommunityPulseRealtime(
+  onPulseChange: () => void
+): () => void {
+  if (!isSupabaseConfigured()) {
+    return () => {};
+  }
+
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  const triggerDebounced = () => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      onPulseChange();
+    }, 200);
+  };
+
+  const channel = supabase
+    .channel('nexora-community-pulse-live')
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'community_highlights' },
+      triggerDebounced
+    )
+    .subscribe();
+
+  return () => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    supabase.removeChannel(channel).catch(() => {});
+  };
+}
+
+/**
  * Queries organizer Nexora Wallet & post-event unlock summary from Supabase RPC.
  */
 export async function getOrganizerWalletSummaryInSupabase(organizerId: string) {
@@ -1201,100 +1274,95 @@ function mapSupabaseTicketRow(row: any, fallbackEvent?: { title?: string; date?:
 }
 
 /**
- * Inserts a new order and its line items directly into Supabase `public.orders` and `public.order_items`.
+ * Creates a server-authoritative order and its line items in Supabase `public.orders` and `public.order_items`,
+ * supporting both guest buyers and signed-in accounts.
  */
 export async function createOrderInSupabase(
   order: Order,
   eventSlug?: string
-): Promise<{ synced: boolean; supabaseOrderId?: string; error?: string }> {
+): Promise<{ synced: boolean; supabaseOrderId?: string; order?: Order; error?: string }> {
   if (!isSupabaseConfigured()) {
     return { synced: false };
   }
 
   try {
     const session = await supabaseGetSession();
-    if (!session) {
-      return { synced: false };
-    }
-
     const ctx = await resolveSupabaseEventContext(order.eventId, eventSlug, order.eventTitle);
     if (!ctx) {
-      return { synced: false };
+      return { synced: false, error: 'Event inventory record could not be resolved in Supabase.' };
     }
 
     const orderUuid = isValidUuid(order.id) ? order.id : crypto.randomUUID();
-    const resolvedItems = order.items.map((item) => {
-      const tierUuid = isValidUuid(item.tierId)
-        ? item.tierId
-        : ctx.tierIdByName.get(item.tierName.trim().toLowerCase()) || null;
-      return { ...item, supabaseTierId: tierUuid };
+    const resolvedItems = order.items
+      .map((item) => {
+        const tierUuid = isValidUuid(item.tierId)
+          ? item.tierId
+          : ctx.tierIdByName.get(item.tierName.trim().toLowerCase()) || null;
+        return tierUuid ? { tierId: tierUuid, quantity: item.quantity } : null;
+      })
+      .filter((it): it is { tierId: string; quantity: number } => Boolean(it));
+
+    if (resolvedItems.length === 0) {
+      return { synced: false, error: 'Selected ticket tiers could not be matched in Supabase.' };
+    }
+
+    const res = await fetch('/api/orders/create', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'NexoraWeb',
+        ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
+      },
+      body: JSON.stringify({
+        orderId: orderUuid,
+        orderReference: order.orderReference,
+        eventId: ctx.supabaseEventId,
+        customerName: order.customerName,
+        customerEmail: order.customerEmail,
+        customerPhone: order.customerPhone || '',
+        items: resolvedItems,
+        promoCode: order.promoCodeApplied || undefined,
+      }),
     });
 
-    const { error: orderErr } = await supabase.from('orders').insert([
-      {
-        id: orderUuid,
-        order_reference: order.orderReference,
-        customer_id: session.user.id,
-        customer_name: order.customerName,
-        customer_email: order.customerEmail,
-        customer_phone: order.customerPhone || null,
-        event_id: ctx.supabaseEventId,
-        event_title: order.eventTitle,
-        subtotal_minor: order.subtotalMinor,
-        fee_minor: order.feeMinor,
-        discount_minor: order.discountMinor,
-        tax_minor: order.taxMinor,
-        total_minor: order.totalMinor,
-        currency: order.currency,
-        payment_status: 'created',
-        payment_method: order.paymentMethod || 'pending',
-        payment_provider: order.paymentProvider === 'nexora_credits' ? 'nexora_credits' : 'stripe_card',
-        transaction_reference: order.transactionReference,
-        promo_code_applied: order.promoCodeApplied || null,
-        credits_redeemed_tokens: order.creditsRedeemedTokens || 0,
-        credits_redeemed_minor: order.creditsRedeemedMinor || 0,
-        credits_minted_tokens: order.creditsMintedTokens || 0,
-        expires_at: order.expiresAt,
-      },
-    ]);
+    const data = (await res.json().catch(() => null)) as {
+      synced?: boolean;
+      supabaseOrderId?: string;
+      order?: any;
+      items?: any[];
+      error?: string;
+    } | null;
 
-    if (orderErr) {
-      return { synced: false, error: orderErr.message };
+    if (!res.ok || !data?.synced) {
+      return {
+        synced: false,
+        error: data?.error || 'Unable to register order in Supabase.',
+      };
     }
 
-    const validOrderItems = resolvedItems
-      .filter((it) => Boolean(it.supabaseTierId))
-      .map((it) => ({
-        order_id: orderUuid,
-        tier_id: it.supabaseTierId as string,
-        tier_name: it.tierName,
-        quantity: it.quantity,
-        unit_price_minor: it.unitPriceMinor,
-        total_price_minor: it.totalPriceMinor,
-        currency: order.currency,
-      }));
+    const mappedOrder = data.order
+      ? mapSupabaseOrderRow({ ...data.order, order_items: data.items || data.order.order_items || [] })
+      : order;
 
-    if (validOrderItems.length > 0) {
-      const { error: itemsErr } = await supabase.from('order_items').insert(validOrderItems);
-      if (itemsErr) {
-        return { synced: false, supabaseOrderId: orderUuid, error: itemsErr.message };
-      }
-    }
-
-    return { synced: true, supabaseOrderId: orderUuid };
+    return {
+      synced: true,
+      supabaseOrderId: data.supabaseOrderId || mappedOrder.id,
+      order: mappedOrder,
+    };
   } catch (err: any) {
     return { synced: false, error: err?.message || 'Unable to write order to Supabase.' };
   }
 }
 
 /**
- * Settles payment, decrements tier capacity, issues cryptographic tickets,
- * and records GAAP ledger entries via Supabase `finalize_order_payment` RPC.
+ * Settles payment, verifies Stripe capture for paid orders, decrements tier capacity,
+ * issues cryptographic tickets, and records GAAP ledger entries via `/api/orders/finalize`.
  */
 export async function finalizeOrderPaymentInSupabase(params: {
   order: Order;
   paymentProvider: Order['paymentProvider'];
   paymentMethod: string;
+  gatewayReference?: string;
   eventDate?: string;
   eventVenue?: string;
 }): Promise<{
@@ -1308,37 +1376,36 @@ export async function finalizeOrderPaymentInSupabase(params: {
   }
 
   try {
-    const session = await supabaseGetSession();
-    if (!session) {
-      return { synced: false };
-    }
-
-    const dbProvider =
-      params.paymentProvider === 'sandbox' ? 'stripe_card' : params.paymentProvider;
-    const paymentRail =
-      params.paymentProvider === 'nexora_credits' || params.order.totalMinor === 0
-        ? 'free'
-        : 'card';
-    const momoChannel = null;
-
-    const { data, error } = await supabase.rpc('finalize_order_payment', {
-      p_order_id: params.order.id,
-      p_payment_provider: dbProvider,
-      p_payment_method: params.paymentMethod,
-      p_payment_rail: paymentRail,
-      p_mobile_money_channel: momoChannel,
+    const res = await fetch('/api/orders/finalize', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'NexoraWeb',
+      },
+      body: JSON.stringify({
+        orderId: params.order.id,
+        paymentMethod: params.paymentMethod,
+        gatewayReference: params.gatewayReference,
+        customAnswers: params.order.customAnswers,
+      }),
     });
 
-    if (error) {
-      return { synced: false, error: error.message };
+    const data = (await res.json().catch(() => null)) as {
+      synced?: boolean;
+      order?: any;
+      tickets?: any[];
+      error?: string;
+    } | null;
+
+    if (!res.ok || !data?.synced) {
+      return {
+        synced: false,
+        error: data?.error || 'Supabase payment finalization declined.',
+      };
     }
 
-    if (data && data.success === false) {
-      return { synced: false, error: data.error || 'Supabase payment finalization declined.' };
-    }
-
-    const mappedOrder = data?.order ? mapSupabaseOrderRow(data.order) : params.order;
-    const rawTickets = Array.isArray(data?.tickets) ? data.tickets : [];
+    const mappedOrder = data.order ? mapSupabaseOrderRow(data.order) : params.order;
+    const rawTickets = Array.isArray(data.tickets) ? data.tickets : [];
     const tierNameById = new Map(params.order.items.map((it) => [it.tierId, it.tierName]));
     const mappedTickets: Ticket[] = rawTickets.map((t: any) =>
       mapSupabaseTicketRow(t, {
@@ -1349,13 +1416,6 @@ export async function finalizeOrderPaymentInSupabase(params: {
       })
     );
 
-    if ((params.order.creditsMintedTokens || 0) > 0) {
-      await supabase
-        .from('orders')
-        .update({ credits_minted_tokens: params.order.creditsMintedTokens })
-        .eq('id', params.order.id);
-    }
-
     return {
       synced: true,
       order: mappedOrder,
@@ -1363,6 +1423,57 @@ export async function finalizeOrderPaymentInSupabase(params: {
     };
   } catch (err: any) {
     return { synced: false, error: err?.message || 'Unable to finalize order payment in Supabase.' };
+  }
+}
+
+export async function recoverStripeOrderFromServer(params: {
+  sessionId: string;
+  orderReference: string;
+}): Promise<{
+  recovered: boolean;
+  paid?: boolean;
+  sessionId?: string;
+  paymentIntentId?: string;
+  eventId?: string;
+  selectedItems?: Array<{ tierId: string; quantity: number }>;
+  order?: Order;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/orders/recover-stripe-return', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'NexoraWeb',
+      },
+      body: JSON.stringify(params),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      recovered?: boolean;
+      paid?: boolean;
+      sessionId?: string;
+      paymentIntentId?: string;
+      eventId?: string;
+      selectedItems?: Array<{ tierId: string; quantity: number }>;
+      order?: any;
+      error?: string;
+    } | null;
+
+    if (!res.ok || !data?.recovered || !data.order) {
+      return { recovered: false, error: data?.error || 'Unable to recover Stripe checkout session.' };
+    }
+
+    return {
+      recovered: true,
+      paid: Boolean(data.paid),
+      sessionId: data.sessionId || params.sessionId,
+      paymentIntentId: data.paymentIntentId || params.sessionId,
+      eventId: data.eventId || String(data.order.event_id || ''),
+      selectedItems: Array.isArray(data.selectedItems) ? data.selectedItems : [],
+      order: mapSupabaseOrderRow(data.order),
+    };
+  } catch (err: any) {
+    return { recovered: false, error: err?.message || 'Unable to recover Stripe checkout session.' };
   }
 }
 
@@ -1432,11 +1543,39 @@ export async function transferTicketInSupabase(ticket: Ticket): Promise<boolean>
 }
 
 /**
+ * Resolves the authoritative platform role from `public.profiles.role` for the signed-in user,
+ * falling back cleanly to `user_metadata.role` normalized across all 6 Supabase enum roles.
+ */
+export async function fetchUserRoleFromSupabase(
+  userId: string,
+  fallbackRawRole?: unknown
+): Promise<PlatformRole> {
+  const fallback = normalizePlatformRole(fallbackRawRole, 'attendee');
+  if (!isSupabaseConfigured() || !isValidUuid(userId)) {
+    return fallback;
+  }
+  try {
+    const { data, error } = await supabase
+      .from('profiles')
+      .select('role')
+      .eq('id', userId)
+      .maybeSingle();
+    if (!error && data?.role) {
+      return normalizePlatformRole(data.role, fallback);
+    }
+  } catch {
+    // Non-fatal fallback
+  }
+  return fallback;
+}
+
+/**
  * Ensures the signed-in Supabase user has a persisted `public.profiles` and `public.organizer_profiles` row,
  * returning the live Supabase UUID organizer profile.
  */
 export async function ensureOrganizerProfileInSupabase(params?: {
   organizerId?: string;
+  role?: PlatformRole;
   name?: string;
   legalEntityName?: string;
   email?: string;
@@ -1468,11 +1607,15 @@ export async function ensureOrganizerProfileInSupabase(params?: {
       userEmail.split('@')[0] ||
       'Organizer'
     ).trim();
+    const resolvedRole = normalizePlatformRole(
+      params?.role ?? session.user.user_metadata?.role,
+      'organizer'
+    );
 
     // Ensure FK parent row in public.profiles exists for this user
     const { data: existingProfile } = await supabase
       .from('profiles')
-      .select('id')
+      .select('id, role')
       .eq('id', userId)
       .maybeSingle();
 
@@ -1480,7 +1623,7 @@ export async function ensureOrganizerProfileInSupabase(params?: {
       const { error: profileErr } = await supabase.from('profiles').insert([
         {
           id: userId,
-          role: 'organizer',
+          role: resolvedRole,
           name: userName,
           email: userEmail || `org-${userId.slice(0, 8)}@nexora.africa`,
           country: params?.country || 'ZA',
@@ -1834,7 +1977,7 @@ export async function publishEventInSupabase(
       min_per_order: Math.max(1, Math.round(Number(t.minPerOrder || 1))),
       max_per_order: Math.max(1, Math.round(Number(t.maxPerOrder || 10))),
       sales_start: t.salesStart ? new Date(t.salesStart).toISOString() : new Date().toISOString(),
-      sales_end: t.salesEnd ? new Date(t.salesEnd).toISOString() : safeEnd,
+      sales_end: t.salesEnd && new Date(t.salesEnd) > new Date() ? new Date(t.salesEnd).toISOString() : safeEnd,
       status: t.status || 'active',
     }));
 
@@ -2022,6 +2165,36 @@ export async function sendTicketConfirmationEmail(params: {
 }): Promise<{ delivered: boolean; deliveries?: Array<{ provider: string; ok: boolean; detail?: string }> }> {
   try {
     const res = await fetch('/api/email/send-ticket', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'NexoraWeb',
+      },
+      body: JSON.stringify(params),
+    });
+    if (!res.ok) return { delivered: false };
+    return await res.json();
+  } catch {
+    return { delivered: false };
+  }
+}
+
+/**
+ * Dispatches transactional event-published confirmation email via Zernio Email API
+ * with MailerLite subscriber sync fallback.
+ */
+export async function sendEventPublishedConfirmationEmail(params: {
+  organizerEmail: string;
+  organizerName: string;
+  eventTitle: string;
+  eventSlug?: string;
+  eventDate?: string;
+  eventVenue?: string;
+  tierCount?: number;
+  provider?: 'auto' | 'zernio' | 'mailerlite';
+}): Promise<{ delivered: boolean; deliveries?: Array<{ provider: string; ok: boolean; detail?: string }> }> {
+  try {
+    const res = await fetch('/api/email/send-event-published', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

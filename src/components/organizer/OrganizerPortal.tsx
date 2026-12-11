@@ -285,6 +285,14 @@ export const OrganizerPortal: React.FC<OrganizerPortalProps> = ({
     };
   }, [currentOrgId]);
 
+  useEffect(() => {
+    const unsubscribeStore = store.subscribe(() => {
+      setOrganizers([...store.getOrganizers()]);
+      setWalletRefreshTick(t => t + 1);
+    });
+    return () => unsubscribeStore();
+  }, []);
+
   const allEvents = currentOrg
     ? store.getPlatformEvents().filter(e => e.organizer.id === currentOrg.id)
     : [];

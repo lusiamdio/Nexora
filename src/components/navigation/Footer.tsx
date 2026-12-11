@@ -120,8 +120,11 @@ export const Footer: React.FC<FooterProps> = ({
                 </li>
               )}
 
-              {/* Guest Ticket Scanner: Visible only to Admins (NEVER to Buyer) */}
-              {currentUser?.role === 'admin' && (
+              {/* Guest Ticket Scanner: Visible to scanner, gate_supervisor, organizer, and admin */}
+              {(currentUser?.role === 'scanner' ||
+                currentUser?.role === 'gate_supervisor' ||
+                currentUser?.role === 'organizer' ||
+                currentUser?.role === 'admin') && (
                 <li>
                   <button 
                     onClick={() => onNavigatePortal && onNavigatePortal('scanner')}

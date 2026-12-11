@@ -439,7 +439,7 @@ export interface AuthUser {
   id: string;
   name: string;
   email: string;
-  role: 'attendee' | 'organizer' | 'admin' | 'support_lead' | 'gate_supervisor';
+  role: 'attendee' | 'organizer' | 'scanner' | 'admin' | 'support_lead' | 'gate_supervisor';
   avatar?: string;
   provider?: 'password' | 'google' | 'apple' | 'magic_link' | 'supabase';
   organizationId?: string;
@@ -636,11 +636,11 @@ export interface CashlessWristband {
 
 export interface CommunityHighlight {
   id: string;
-  eventId: string;
+  eventId?: string;
   eventTitle: string;
   authorName: string;
   authorHandle: string;
-  authorAvatar: string;
+  authorAvatar?: string;
   roleBadge: string;
   platform: 'instagram' | 'x' | 'tiktok';
   imageUrl: string;
@@ -651,6 +651,8 @@ export interface CommunityHighlight {
   userLiked?: boolean;
   timestamp: string;
   city: string;
+  createdAt?: string;
+  expiresAt?: string;
 }
 
 export type CreditTokenTier = 'Bronze' | 'Silver' | 'Gold' | 'Obsidian';

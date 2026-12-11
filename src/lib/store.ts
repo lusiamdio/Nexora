@@ -46,6 +46,8 @@ import {
   isValidEmail,
   sanitizeText,
   isSafeHttpsUrl,
+  PlatformRole,
+  normalizePlatformRole,
 } from './security';
 import { tokenizationService } from './TokenizationService';
 import {
@@ -66,6 +68,8 @@ import {
 } from './supabase';
 
 const STORAGE_KEY_PREFIX = 'nexora_db_v6_';
+const GUEST_SESSION_ORDERS_KEY = 'nexora_guest_session_orders_v1';
+const GUEST_SESSION_TICKETS_KEY = 'nexora_guest_session_tickets_v1';
 
 const LEGACY_DEMO_EVENT_IDS = new Set([
   'evt-cape-town-vibes-2026',
@@ -85,6 +89,28 @@ const LEGACY_DEMO_PULSE_IDS = new Set([
   'pulse-7',
   'pulse-8',
 ]);
+
+const COMMUNITY_POST_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function getCommunityHighlightExpiryMs(item: CommunityHighlight): number {
+  if (item.expiresAt) {
+    const exp = new Date(item.expiresAt).getTime();
+    if (Number.isFinite(exp)) return exp;
+  }
+  if (item.createdAt) {
+    const created = new Date(item.createdAt).getTime();
+    if (Number.isFinite(created)) return created + COMMUNITY_POST_TTL_MS;
+  }
+  return 0;
+}
+
+function isCommunityHighlightActive(item: CommunityHighlight, nowMs = Date.now()): boolean {
+  if (!item || !item.id || LEGACY_DEMO_PULSE_IDS.has(item.id) || !isValidUuid(item.id)) {
+    return false;
+  }
+  const expiresMs = getCommunityHighlightExpiryMs(item);
+  return expiresMs > nowMs;
+}
 
 function loadFromStorage<T>(key: string, defaultValue: T): T {
   try {
@@ -424,35 +450,97 @@ class NexoraStore {
   private creditWallets: CreditTokenWallet[] = [];
   private creditTransactions: CreditTokenTransaction[] = [];
   private creditVouchers: CreditTokenVoucher[] = [];
-  private userRole: 'attendee' | 'organizer' | 'scanner' | 'admin' = 'organizer';
+  private userRole: PlatformRole = 'organizer';
   private selectedCurrency = 'ZAR';
   private currentUser: AuthUser | null = null;
+  private changeListeners = new Set<() => void>();
+  private catalogChannel: BroadcastChannel | null = null;
   private pendingOrderSyncs = new Map<
     string,
-    Promise<{ synced: boolean; supabaseOrderId?: string; error?: string }>
+    Promise<{ synced: boolean; supabaseOrderId?: string; order?: Order; error?: string }>
   >();
 
   constructor() {
+    if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
+      try {
+        this.catalogChannel = new BroadcastChannel('nexora_catalog_sync');
+        this.catalogChannel.onmessage = () => {
+          this.communityHighlights = loadFromStorage<CommunityHighlight[]>('community_highlights', [])
+            .filter((h) => isCommunityHighlightActive(h));
+          if (isSupabaseConfigured()) {
+            void this.hydrateCatalogFromSupabase();
+            void this.hydrateCommunityHighlightsFromSupabase();
+          } else {
+            this.events = loadFromStorage('events', INITIAL_EVENTS);
+            this.notifyListeners(false);
+          }
+        };
+      } catch {
+        this.catalogChannel = null;
+      }
+    }
     this.init();
+  }
+
+  public subscribe(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  private notifyListeners(broadcast = true): void {
+    this.changeListeners.forEach((listener) => {
+      try {
+        listener();
+      } catch {
+        // Ignore subscriber callback errors
+      }
+    });
+    if (broadcast && this.catalogChannel) {
+      try {
+        this.catalogChannel.postMessage({ type: 'catalog_updated', ts: Date.now() });
+      } catch {
+        // Ignore channel errors
+      }
+    }
   }
 
   private init() {
     this.events = loadFromStorage('events', INITIAL_EVENTS);
     this.organizers = loadFromStorage('organizers', []);
     this.promoCodes = loadFromStorage('promos', INITIAL_PROMO_CODES);
-    // One-time cleanup: purge any legacy demo events & fake highlights cached in browser localStorage while preserving live user events
+    // Strict cleanup: purge all legacy mock events, non-UUID demo caches, and all mock community pulse posts
     if (typeof window !== 'undefined') {
       try {
-        if (localStorage.getItem('nexora_demo_events_purged_v7') !== 'true') {
-          const cleanedEvents = this.events.filter(e => !LEGACY_DEMO_EVENT_IDS.has(e.id));
-          if (cleanedEvents.length !== this.events.length) {
-            this.events = cleanedEvents;
-            saveToStorage('events', this.events);
-          }
-          const storedHighlights = loadFromStorage<CommunityHighlight[]>('community_highlights', []);
-          const cleanedHighlights = storedHighlights.filter(h => !LEGACY_DEMO_PULSE_IDS.has(h.id));
-          saveToStorage('community_highlights', cleanedHighlights);
+        if (localStorage.getItem('nexora_clean_catalog_v8') !== 'true') {
+          const legacyEventKeys = [
+            'nexora_db_v2_events',
+            'nexora_db_v3_events',
+            'nexora_db_v4_events',
+            'nexora_db_v5_events',
+            'nexora_db_v2_community_highlights',
+            'nexora_db_v3_community_highlights',
+            'nexora_db_v4_community_highlights',
+            'nexora_db_v5_community_highlights',
+            STORAGE_KEY_PREFIX + 'community_highlights',
+            'community_highlights',
+          ];
+          legacyEventKeys.forEach((k) => {
+            try {
+              localStorage.removeItem(k);
+            } catch {}
+          });
+
+          const cleanedEvents = this.events.filter((e) => {
+            if (LEGACY_DEMO_EVENT_IDS.has(e.id)) return false;
+            if (isSupabaseConfigured() && !isValidUuid(e.id)) return false;
+            return true;
+          });
+          this.events = cleanedEvents;
+          saveToStorage('events', this.events);
           localStorage.setItem('nexora_demo_events_purged_v7', 'true');
+          localStorage.setItem('nexora_clean_catalog_v8', 'true');
         }
       } catch {
         // Ignore storage errors
@@ -488,17 +576,29 @@ class NexoraStore {
       }
     }
 
+    let sessionOrders: Order[] = [];
+    let sessionTickets: Ticket[] = [];
     if (typeof window !== 'undefined') {
       try {
         localStorage.removeItem(STORAGE_KEY_PREFIX + 'orders');
         localStorage.removeItem(STORAGE_KEY_PREFIX + 'tickets');
+        const rawOrders = sessionStorage.getItem(GUEST_SESSION_ORDERS_KEY);
+        const rawTickets = sessionStorage.getItem(GUEST_SESSION_TICKETS_KEY);
+        if (rawOrders) {
+          const parsed = safeJsonParse<Order[]>(rawOrders, []);
+          if (Array.isArray(parsed)) sessionOrders = parsed;
+        }
+        if (rawTickets) {
+          const parsed = safeJsonParse<Ticket[]>(rawTickets, []);
+          if (Array.isArray(parsed)) sessionTickets = parsed;
+        }
       } catch {
         // Ignore
       }
     }
 
-    this.orders = [];
-    this.tickets = [];
+    this.orders = sessionOrders;
+    this.tickets = sessionTickets;
     this.checkIns = loadFromStorage('checkins', []);
     this.ledger = loadFromStorage('ledger', []);
     this.platformUsers = loadFromStorage('platform_users', []);
@@ -513,7 +613,9 @@ class NexoraStore {
     this.activityFeed = loadFromStorage('activity', []);
     this.selectedCurrency = loadFromStorage('currency', 'ZAR');
     this.waitlist = loadFromStorage('waitlist', []);
-    this.communityHighlights = loadFromStorage('community_highlights', INITIAL_COMMUNITY_HIGHLIGHTS);
+    this.communityHighlights = loadFromStorage<CommunityHighlight[]>('community_highlights', INITIAL_COMMUNITY_HIGHLIGHTS)
+      .filter((h) => isCommunityHighlightActive(h));
+    saveToStorage('community_highlights', this.communityHighlights);
     this.wristbands = loadFromStorage('wristbands', []);
     this.creditWallets = loadFromStorage('credit_wallets', []);
     this.creditTransactions = loadFromStorage('credit_transactions', []);
@@ -536,12 +638,12 @@ class NexoraStore {
   }
 
   // Role
-  public getUserRole(): 'attendee' | 'organizer' | 'scanner' | 'admin' {
+  public getUserRole(): PlatformRole {
     return this.userRole;
   }
 
-  public setUserRole(role: 'attendee' | 'organizer' | 'scanner' | 'admin'): void {
-    this.userRole = role;
+  public setUserRole(role: PlatformRole): void {
+    this.userRole = normalizePlatformRole(role, 'attendee');
   }
 
   // Events
@@ -579,6 +681,7 @@ class NexoraStore {
       actor: created.organizer.name,
     });
 
+    this.notifyListeners();
     return created;
   }
 
@@ -628,6 +731,7 @@ class NexoraStore {
         actor: dbRes.event.organizer.name,
       });
 
+      this.notifyListeners();
       return { success: true, event: dbRes.event, supabaseSynced: true };
     }
 
@@ -652,17 +756,9 @@ class NexoraStore {
     const remoteEvents = await fetchEventsFromSupabase(orgLookup);
     if (!remoteEvents) return false;
 
-    const remoteIds = new Set(remoteEvents.map((e) => e.id));
-    const remoteSlugs = new Set(remoteEvents.map((e) => e.slug));
-
-    const retainedLocal = this.events.filter((e) => {
-      if (remoteIds.has(e.id) || remoteSlugs.has(e.slug)) return false;
-      // Preserve purely local unsynced items created offline
-      return !isValidUuid(e.id);
-    });
-
-    this.events = [...remoteEvents, ...retainedLocal];
+    this.events = [...remoteEvents];
     saveToStorage('events', this.events);
+    this.notifyListeners(false);
     return true;
   }
 
@@ -692,6 +788,7 @@ class NexoraStore {
           if (i !== -1) {
             this.events[i] = res.event;
             saveToStorage('events', this.events);
+            this.notifyListeners();
           }
         }
       });
@@ -704,6 +801,7 @@ class NexoraStore {
       actor: updated.organizer.name,
     });
 
+    this.notifyListeners();
     return updated;
   }
 
@@ -725,6 +823,7 @@ class NexoraStore {
         if (idx !== -1) {
           this.events[idx] = res.event;
           saveToStorage('events', this.events);
+          this.notifyListeners();
         }
         return { success: true, event: res.event };
       }
@@ -750,6 +849,7 @@ class NexoraStore {
       actor: deleted.organizer.name,
     });
 
+    this.notifyListeners();
     return true;
   }
 
@@ -771,6 +871,7 @@ class NexoraStore {
         description: `Event "${deleted.title}" was permanently removed from portfolio`,
         actor: deleted.organizer.name,
       });
+      this.notifyListeners();
     }
     return { success: true };
   }
@@ -1092,6 +1193,7 @@ class NexoraStore {
 
     const syncResult = await pending;
     if (!syncResult.synced && syncResult.error) {
+      this.orders = this.orders.filter((o) => o.id !== res.order.id);
       return {
         order: res.order,
         success: false,
@@ -1100,8 +1202,22 @@ class NexoraStore {
       };
     }
 
+    let authoritativeOrder = res.order;
+    if (syncResult.synced && syncResult.order) {
+      const idx = this.orders.findIndex((o) => o.id === res.order.id);
+      authoritativeOrder = {
+        ...res.order,
+        ...syncResult.order,
+        customAnswers: res.order.customAnswers,
+      };
+      if (idx !== -1) {
+        this.orders[idx] = authoritativeOrder;
+      }
+    }
+
     return {
-      ...res,
+      order: authoritativeOrder,
+      success: true,
       supabaseSynced: syncResult.synced,
     };
   }
@@ -1121,7 +1237,19 @@ class NexoraStore {
       ...data.tickets,
       ...this.tickets.filter((t) => !existingTicketIds.has(t.id)),
     ];
+    this.persistGuestSessionState();
+    this.notifyListeners(false);
     return true;
+  }
+
+  private persistGuestSessionState(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      sessionStorage.setItem(GUEST_SESSION_ORDERS_KEY, JSON.stringify(this.orders.slice(0, 25)));
+      sessionStorage.setItem(GUEST_SESSION_TICKETS_KEY, JSON.stringify(this.tickets.slice(0, 60)));
+    } catch {
+      // Ignore quota errors
+    }
   }
 
   public finalizeOrderPayment(
@@ -1358,6 +1486,9 @@ class NexoraStore {
       actor: order.customerName,
     });
 
+    this.persistGuestSessionState();
+    this.notifyListeners();
+
     // Synchronize payment & issued passes directly to Supabase when not invoked via finalizeOrderPaymentAsync
     if (!this.pendingOrderSyncs.has(`__async_${order.id}`)) {
       const pendingCreate = this.pendingOrderSyncs.get(order.id);
@@ -1376,10 +1507,21 @@ class NexoraStore {
     return { success: true, tickets: generatedTickets, order };
   }
 
+  public registerOrderSnapshot(order: Order): void {
+    const idx = this.orders.findIndex((o) => o.id === order.id);
+    if (idx === -1) {
+      this.orders.unshift(order);
+    } else {
+      this.orders[idx] = { ...this.orders[idx], ...order };
+    }
+    this.persistGuestSessionState();
+  }
+
   public async finalizeOrderPaymentAsync(
     orderId: string,
     paymentProvider: Order['paymentProvider'],
-    paymentMethod: string
+    paymentMethod: string,
+    gatewayReference?: string
   ): Promise<{ success: boolean; tickets: Ticket[]; order?: Order; supabaseSynced?: boolean; error?: string }> {
     const pendingCreate = this.pendingOrderSyncs.get(orderId);
     if (pendingCreate) {
@@ -1388,6 +1530,16 @@ class NexoraStore {
         return { success: false, tickets: [], supabaseSynced: false, error: createSync.error };
       }
     }
+
+    const orderBefore = this.orders.find((o) => o.id === orderId);
+    const prevStatus = orderBefore?.paymentStatus || 'created';
+    const prevEventSnapshot = orderBefore
+      ? this.events.find((e) => e.id === orderBefore.eventId)?.tickets.map((t) => ({
+          id: t.id,
+          remaining: t.remaining,
+          status: t.status,
+        }))
+      : undefined;
 
     const lockKey = `__async_${orderId}`;
     this.pendingOrderSyncs.set(lockKey, Promise.resolve({ synced: true }));
@@ -1403,11 +1555,30 @@ class NexoraStore {
       order: localRes.order,
       paymentProvider,
       paymentMethod,
+      gatewayReference,
       eventDate: event?.startDate,
       eventVenue: event ? `${event.venue.name}, ${event.venue.city}` : undefined,
     });
 
     if (!dbRes.synced && dbRes.error) {
+      const localIds = new Set(localRes.tickets.map((t) => t.id));
+      this.tickets = this.tickets.filter((t) => !localIds.has(t.id));
+      const ordIdx = this.orders.findIndex((o) => o.id === orderId);
+      if (ordIdx !== -1) {
+        this.orders[ordIdx] = { ...this.orders[ordIdx], paymentStatus: prevStatus };
+      }
+      if (prevEventSnapshot && event) {
+        for (const snap of prevEventSnapshot) {
+          const tier = event.tickets.find((t) => t.id === snap.id);
+          if (tier) {
+            tier.remaining = snap.remaining;
+            tier.status = snap.status;
+          }
+        }
+        saveToStorage('events', this.events);
+      }
+      this.persistGuestSessionState();
+      this.notifyListeners(false);
       return {
         success: false,
         tickets: [],
@@ -1426,6 +1597,8 @@ class NexoraStore {
           ...dbRes.tickets,
           ...this.tickets.filter((t) => !localIds.has(t.id)),
         ];
+        this.persistGuestSessionState();
+        this.notifyListeners();
         return {
           success: true,
           order: dbRes.order,
@@ -1433,6 +1606,8 @@ class NexoraStore {
           supabaseSynced: true,
         };
       }
+      this.persistGuestSessionState();
+      this.notifyListeners();
       return {
         success: true,
         order: dbRes.order,
@@ -1441,6 +1616,7 @@ class NexoraStore {
       };
     }
 
+    this.persistGuestSessionState();
     return { ...localRes, supabaseSynced: dbRes.synced };
   }
 
@@ -2481,6 +2657,7 @@ class NexoraStore {
       const localExisting = activeUser ? this.ensureOrganizerForUser(activeUser) : this.organizers[0];
       const res = await ensureOrganizerProfileInSupabase({
         organizerId: localExisting?.id,
+        role: activeUser?.role,
         name: localExisting?.name || (activeUser?.name ? `${activeUser.name} Events` : undefined),
         legalEntityName: localExisting?.legalEntityName,
         email: localExisting?.email || activeUser?.email,
@@ -2860,35 +3037,39 @@ class NexoraStore {
   }
 
   public setCurrentUser(user: AuthUser | null): void {
-    this.currentUser = user;
+    const normalizedUser = user
+      ? { ...user, role: normalizePlatformRole(user.role, 'attendee') }
+      : null;
+    this.currentUser = normalizedUser;
+    this.userRole = normalizedUser ? normalizedUser.role : 'attendee';
     saveToStorage('auth_user', this.currentUser);
-    if (user) {
+    if (normalizedUser) {
       // Register / update user in real-time platform directory
       const idx = this.platformUsers.findIndex(
-        u => u.id === user.id || u.email.toLowerCase() === user.email.toLowerCase()
+        u => u.id === normalizedUser.id || u.email.toLowerCase() === normalizedUser.email.toLowerCase()
       );
       const now = new Date().toISOString();
       if (idx === -1) {
         this.platformUsers.unshift({
-          ...user,
-          status: user.status || 'active',
-          registeredAt: user.registeredAt || now,
+          ...normalizedUser,
+          status: normalizedUser.status || 'active',
+          registeredAt: normalizedUser.registeredAt || now,
           lastLoginAt: now,
         });
       } else {
         this.platformUsers[idx] = {
           ...this.platformUsers[idx],
-          ...user,
+          ...normalizedUser,
           lastLoginAt: now,
         };
       }
       saveToStorage('platform_users', this.platformUsers);
 
-      if (user.role === 'organizer') {
-        const org = this.ensureOrganizerForUser(user);
-        if (user.organizationId !== org.id) {
-          user.organizationId = org.id;
-          this.currentUser = user;
+      if (normalizedUser.role === 'organizer') {
+        const org = this.ensureOrganizerForUser(normalizedUser);
+        if (normalizedUser.organizationId !== org.id) {
+          normalizedUser.organizationId = org.id;
+          this.currentUser = normalizedUser;
           saveToStorage('auth_user', this.currentUser);
         }
       }
@@ -2896,15 +3077,27 @@ class NexoraStore {
       this.logActivity({
         type: 'checkin',
         title: 'User Authenticated',
-        description: `${user.name} logged in as ${user.role}`,
-        actor: user.name,
+        description: `${normalizedUser.name} logged in as ${normalizedUser.role}`,
+        actor: normalizedUser.name,
       });
     }
   }
 
   public logout(): void {
     this.currentUser = null;
+    this.userRole = 'attendee';
+    this.orders = [];
+    this.tickets = [];
+    if (typeof window !== 'undefined') {
+      try {
+        sessionStorage.removeItem(GUEST_SESSION_ORDERS_KEY);
+        sessionStorage.removeItem(GUEST_SESSION_TICKETS_KEY);
+      } catch {
+        // Ignore storage errors
+      }
+    }
     saveToStorage('auth_user', null);
+    this.notifyListeners(false);
   }
 
   // =========================================================================
@@ -3108,10 +3301,168 @@ class NexoraStore {
   }
 
   // ==========================================
-  // COMMUNITY PULSE HIGHLIGHTS
+  // COMMUNITY PULSE HIGHLIGHTS (7-DAY AUTO-EXPIRY)
   // ==========================================
+  public pruneExpiredCommunityHighlights(): number {
+    const nowMs = Date.now();
+    const before = this.communityHighlights.length;
+    this.communityHighlights = this.communityHighlights.filter((h) =>
+      isCommunityHighlightActive(h, nowMs)
+    );
+    const removed = before - this.communityHighlights.length;
+    if (removed > 0) {
+      saveToStorage('community_highlights', this.communityHighlights);
+      this.notifyListeners(false);
+    }
+    return removed;
+  }
+
   public getCommunityHighlights(): CommunityHighlight[] {
-    return [...this.communityHighlights];
+    const nowMs = Date.now();
+    const active = this.communityHighlights.filter((h) =>
+      isCommunityHighlightActive(h, nowMs)
+    );
+    if (active.length !== this.communityHighlights.length) {
+      this.communityHighlights = active;
+      saveToStorage('community_highlights', this.communityHighlights);
+    }
+    return [...this.communityHighlights].sort((a, b) => {
+      const aTime = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+      const bTime = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+      return bTime - aTime;
+    });
+  }
+
+  public async hydrateCommunityHighlightsFromSupabase(): Promise<boolean> {
+    if (typeof window === 'undefined') return false;
+    try {
+      const res = await fetch('/api/community/highlights', {
+        headers: { 'X-Requested-With': 'NexoraWeb' },
+      });
+      if (!res.ok) return false;
+      const payload = (await res.json()) as {
+        highlights?: CommunityHighlight[];
+        storage?: string;
+      };
+      if (!Array.isArray(payload.highlights)) return false;
+
+      const likedIds = new Set(loadFromStorage<string[]>('community_liked_ids', []));
+      const nowMs = Date.now();
+      const remoteActive = payload.highlights
+        .filter((h) => isCommunityHighlightActive(h, nowMs))
+        .map((h) => ({
+          ...h,
+          userLiked: likedIds.has(h.id),
+        }));
+
+      if (payload.storage === 'supabase') {
+        this.communityHighlights = remoteActive;
+      } else {
+        const remoteMap = new Map(remoteActive.map((h) => [h.id, h]));
+        const localOnly = this.communityHighlights.filter(
+          (h) => !remoteMap.has(h.id) && isCommunityHighlightActive(h, nowMs)
+        );
+        this.communityHighlights = [...remoteActive, ...localOnly];
+      }
+
+      saveToStorage('community_highlights', this.communityHighlights);
+      this.notifyListeners(false);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public async createCommunityHighlightAsync(input: {
+    authorName: string;
+    authorHandle: string;
+    authorAvatar?: string;
+    roleBadge?: string;
+    platform: 'instagram' | 'x' | 'tiktok';
+    imageUrl: string;
+    aspectRatio?: 'square' | 'portrait' | 'tall';
+    quote: string;
+    rating?: number;
+    city: string;
+    eventId?: string;
+    eventTitle?: string;
+  }): Promise<{ success: boolean; highlight?: CommunityHighlight; error?: string }> {
+    const cleanName = sanitizeText(input.authorName, 80);
+    const rawHandle = sanitizeText(input.authorHandle, 50).replace(/\s+/g, '');
+    const normalizedHandle = rawHandle
+      ? rawHandle.startsWith('@')
+        ? rawHandle
+        : `@${rawHandle}`
+      : '';
+    const cleanQuote = sanitizeText(input.quote, 500);
+    const cleanCity = sanitizeText(input.city, 80) || 'Cape Town';
+    const cleanBadge = sanitizeText(input.roleBadge, 50) || 'Attendee';
+    const cleanEventTitle = sanitizeText(input.eventTitle, 140) || 'Nexora Live Experience';
+
+    if (cleanName.length < 2) {
+      return { success: false, error: 'Please enter your name (at least 2 characters).' };
+    }
+    if (!/^@[a-zA-Z0-9_.-]{2,40}$/.test(normalizedHandle)) {
+      return { success: false, error: 'Please enter a valid social handle (e.g. @yourhandle).' };
+    }
+    if (cleanQuote.length < 5) {
+      return { success: false, error: 'Please write a short comment about your experience.' };
+    }
+    if (!input.imageUrl || (!isSafeHttpsUrl(input.imageUrl) && !/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(input.imageUrl))) {
+      return { success: false, error: 'Please upload a photo or provide a valid HTTPS image URL.' };
+    }
+
+    try {
+      const res = await fetch('/api/community/highlights', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'NexoraWeb',
+        },
+        body: JSON.stringify({
+          authorName: cleanName,
+          authorHandle: normalizedHandle,
+          authorAvatar: input.authorAvatar || '',
+          roleBadge: cleanBadge,
+          platform: input.platform,
+          imageUrl: input.imageUrl,
+          aspectRatio: input.aspectRatio || 'portrait',
+          quote: cleanQuote,
+          rating: input.rating || 5,
+          city: cleanCity,
+          eventId: input.eventId && isValidUuid(input.eventId) ? input.eventId : undefined,
+          eventTitle: cleanEventTitle,
+        }),
+      });
+
+      const data = (await res.json().catch(() => ({}))) as {
+        highlight?: CommunityHighlight;
+        error?: string;
+      };
+
+      if (!res.ok || !data.highlight) {
+        return {
+          success: false,
+          error: data.error || 'Could not publish your community post. Please try again.',
+        };
+      }
+
+      const created: CommunityHighlight = {
+        ...data.highlight,
+        userLiked: false,
+      };
+
+      this.communityHighlights = [
+        created,
+        ...this.communityHighlights.filter((h) => h.id !== created.id && isCommunityHighlightActive(h)),
+      ];
+      saveToStorage('community_highlights', this.communityHighlights);
+      this.notifyListeners();
+
+      return { success: true, highlight: created };
+    } catch {
+      return { success: false, error: 'Network error while posting to Community Pulse.' };
+    }
   }
 
   public likeCommunityHighlight(id: string): CommunityHighlight | null {
@@ -3124,7 +3475,27 @@ class NexoraStore {
     item.userLiked = userLiked;
     item.likesCount = likesCount;
 
+    const likedSet = new Set(loadFromStorage<string[]>('community_liked_ids', []));
+    if (userLiked) {
+      likedSet.add(id);
+    } else {
+      likedSet.delete(id);
+    }
+    saveToStorage('community_liked_ids', Array.from(likedSet));
     saveToStorage('community_highlights', this.communityHighlights);
+    this.notifyListeners(false);
+
+    if (typeof window !== 'undefined' && isValidUuid(id)) {
+      void fetch(`/api/community/highlights/${encodeURIComponent(id)}/like`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'NexoraWeb',
+        },
+        body: JSON.stringify({ delta: userLiked ? 1 : -1 }),
+      }).catch(() => {});
+    }
+
     return { ...item };
   }
 
@@ -3971,6 +4342,7 @@ class NexoraStore {
     saveToStorage('team', this.teamMembers);
     saveToStorage('platform_users', this.platformUsers);
     saveToStorage('auth_user', this.currentUser);
+    this.notifyListeners();
   }
 }
 

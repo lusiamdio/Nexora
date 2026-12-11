@@ -146,6 +146,36 @@ export function isSafeHttpsUrl(rawUrl: string): boolean {
   }
 }
 
+export type PlatformRole =
+  | 'attendee'
+  | 'organizer'
+  | 'scanner'
+  | 'admin'
+  | 'support_lead'
+  | 'gate_supervisor';
+
+export const ALL_PLATFORM_ROLES: ReadonlySet<PlatformRole> = new Set<PlatformRole>([
+  'attendee',
+  'organizer',
+  'scanner',
+  'admin',
+  'support_lead',
+  'gate_supervisor',
+]);
+
+export function normalizePlatformRole(
+  rawRole: unknown,
+  fallback: PlatformRole = 'attendee'
+): PlatformRole {
+  if (typeof rawRole === 'string') {
+    const cleaned = rawRole.trim().toLowerCase() as PlatformRole;
+    if (ALL_PLATFORM_ROLES.has(cleaned)) {
+      return cleaned;
+    }
+  }
+  return fallback;
+}
+
 export function sanitizeSelfSignupRole(role: unknown): 'attendee' | 'organizer' {
   return role === 'organizer' ? 'organizer' : 'attendee';
 }

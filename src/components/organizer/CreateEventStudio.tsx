@@ -37,7 +37,8 @@ import {
 } from 'lucide-react';
 import { Event, TicketTier, EventCategory, EventFormat, AgendaItem, Performer } from '../../types';
 import { store } from '../../lib/store';
-import { generateUniqueId } from '../../lib/security';
+import { generateUniqueId, isValidEmail } from '../../lib/security';
+import { sendEventPublishedConfirmationEmail } from '../../lib/supabase';
 import { VenuePlaceAutocomplete } from '../maps/VenuePlaceAutocomplete';
 import { NexoraVenueMap } from '../maps/NexoraVenueMap';
 
@@ -83,6 +84,13 @@ const PRESET_ARTWORKS = [
   { img: artExhibitImg, label: 'Contemporary African Art' },
 ];
 
+const formatFutureDateTimeLocal = (daysAhead: number, hour = 9, minute = 0): string => {
+  const dt = new Date(Date.now() + daysAhead * 24 * 60 * 60 * 1000);
+  dt.setHours(hour, minute, 0, 0);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+};
+
 export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
   onClose,
   onEventCreated,
@@ -122,8 +130,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
   const [venueCountry, setVenueCountry] = useState('South Africa');
   const [venueCoordinates, setVenueCoordinates] = useState<{ lat: number; lng: number } | undefined>(undefined);
   const [virtualUrl, setVirtualUrl] = useState('');
-  const [startDate, setStartDate] = useState('');
-  const [endDate, setEndDate] = useState('');
+  const [startDate, setStartDate] = useState(() => formatFutureDateTimeLocal(14, 9, 0));
+  const [endDate, setEndDate] = useState(() => formatFutureDateTimeLocal(14, 17, 0));
   const [timezone, setTimezone] = useState('Africa/Johannesburg (GMT+2)');
   const [visibility, setVisibility] = useState<'public' | 'unlisted' | 'private' | 'invitation'>('public');
   const currentUser = store.getCurrentUser();
@@ -281,8 +289,11 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
 
   // Apply predefined templates
   const applyTemplate = (tmpl: string) => {
+    const salesStartNow = formatFutureDateTimeLocal(0, 0, 0);
     if (tmpl === 'conference') {
-      setTitle('Africa Fintech & Digital Assets Summit 2026');
+      const eventStart = formatFutureDateTimeLocal(21, 8, 30);
+      const eventEnd = formatFutureDateTimeLocal(22, 17, 30);
+      setTitle('Africa Fintech & Digital Assets Summit');
       setShortSummary('The premier gathering of central bankers, fintech founders, and venture partners.');
       setCategory('Business & Summits');
       setFormat('hybrid');
@@ -290,6 +301,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
       setVenueAddress('1 Lower Long St, Cape Town');
       setVenueCity('Cape Town');
       setVenueCountry('South Africa');
+      setStartDate(eventStart);
+      setEndDate(eventEnd);
       setCoverImage(techSummitImg);
       setCapacityCap(600);
       setTicketTiers([
@@ -304,8 +317,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
           remaining: 500,
           minPerOrder: 1,
           maxPerOrder: 10,
-          salesStart: '2026-10-01T00:00',
-          salesEnd: '2026-11-20T18:00',
+          salesStart: salesStartNow,
+          salesEnd: eventEnd,
           status: 'active',
         },
         {
@@ -319,8 +332,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
           remaining: 400,
           minPerOrder: 1,
           maxPerOrder: 6,
-          salesStart: '2026-10-01T00:00',
-          salesEnd: '2026-11-20T08:00',
+          salesStart: salesStartNow,
+          salesEnd: eventStart,
           status: 'active',
         },
         {
@@ -334,13 +347,15 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
           remaining: 100,
           minPerOrder: 1,
           maxPerOrder: 4,
-          salesStart: '2026-10-01T00:00',
-          salesEnd: '2026-11-20T08:00',
+          salesStart: salesStartNow,
+          salesEnd: eventStart,
           status: 'active',
         },
       ]);
     } else if (tmpl === 'concert') {
-      setTitle('Kigali Soundscape Live Festival 2026');
+      const eventStart = formatFutureDateTimeLocal(28, 17, 0);
+      const eventEnd = formatFutureDateTimeLocal(28, 23, 30);
+      setTitle('Kigali Soundscape Live Festival');
       setShortSummary('Celebrating Afro-electronic rhythms, Amapiano, and live vocalists in the heart of Kigali.');
       setCategory('Concerts & Music');
       setFormat('in_person');
@@ -348,6 +363,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
       setVenueAddress('KG 17 Ave, Kigali');
       setVenueCity('Kigali');
       setVenueCountry('Rwanda');
+      setStartDate(eventStart);
+      setEndDate(eventEnd);
       setCurrency('USD');
       setCoverImage(heroFestivalImg);
       setCapacityCap(3500);
@@ -363,8 +380,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
           remaining: 2500,
           minPerOrder: 1,
           maxPerOrder: 6,
-          salesStart: '2026-10-01T00:00',
-          salesEnd: '2026-12-05T20:00',
+          salesStart: salesStartNow,
+          salesEnd: eventEnd,
           status: 'active',
         },
         {
@@ -378,8 +395,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
           remaining: 800,
           minPerOrder: 1,
           maxPerOrder: 4,
-          salesStart: '2026-10-01T00:00',
-          salesEnd: '2026-12-05T20:00',
+          salesStart: salesStartNow,
+          salesEnd: eventEnd,
           status: 'active',
         },
         {
@@ -393,12 +410,14 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
           remaining: 50,
           minPerOrder: 1,
           maxPerOrder: 2,
-          salesStart: '2026-10-01T00:00',
-          salesEnd: '2026-12-05T18:00',
+          salesStart: salesStartNow,
+          salesEnd: eventStart,
           status: 'active',
         },
       ]);
     } else if (tmpl === 'workshop') {
+      const eventStart = formatFutureDateTimeLocal(14, 9, 0);
+      const eventEnd = formatFutureDateTimeLocal(14, 16, 30);
       setTitle('Hands-On Cloud Architecture & AI Infrastructure Workshop');
       setShortSummary('Intensive technical lab building resilient multi-cloud architectures for high throughput.');
       setCategory('Tech & Innovation');
@@ -407,6 +426,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
       setVenueAddress('Chiromo Road, Westlands');
       setVenueCity('Nairobi');
       setVenueCountry('Kenya');
+      setStartDate(eventStart);
+      setEndDate(eventEnd);
       setCurrency('KES');
       setCoverImage(techSummitImg);
       setCapacityCap(80);
@@ -422,21 +443,25 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
           remaining: 80,
           minPerOrder: 1,
           maxPerOrder: 2,
-          salesStart: '2026-10-01T00:00',
-          salesEnd: '2026-11-10T12:00',
+          salesStart: salesStartNow,
+          salesEnd: eventStart,
           status: 'active',
         },
       ]);
     } else if (tmpl === 'webinar') {
+      const eventStart = formatFutureDateTimeLocal(10, 14, 0);
+      const eventEnd = formatFutureDateTimeLocal(10, 16, 0);
       setTitle('Cross-Border AfCFTA Trade Logistics: Legal & Tax Framework');
       setShortSummary('Strategic briefing on tariff harmonisation and supply chain routing under AfCFTA.');
       setCategory('Business & Summits');
       setFormat('online');
-      setVirtualUrl('https://meet.nexora.events/afcfta-briefing-2026');
+      setVirtualUrl('https://meet.nexora.events/afcfta-briefing');
       setVenueName('Virtual Auditorium (Nexora Broadcast)');
       setVenueAddress('Online Live Stream');
       setVenueCity('Global');
       setVenueCountry('Pan-Africa');
+      setStartDate(eventStart);
+      setEndDate(eventEnd);
       setCoverImage(artExhibitImg);
       setCapacityCap(1000);
       setTicketTiers([
@@ -451,8 +476,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
           remaining: 800,
           minPerOrder: 1,
           maxPerOrder: 1,
-          salesStart: '2026-10-01T00:00',
-          salesEnd: '2026-11-25T14:00',
+          salesStart: salesStartNow,
+          salesEnd: eventEnd,
           status: 'active',
         },
         {
@@ -466,8 +491,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
           remaining: 200,
           minPerOrder: 1,
           maxPerOrder: 3,
-          salesStart: '2026-10-01T00:00',
-          salesEnd: '2026-11-25T14:00',
+          salesStart: salesStartNow,
+          salesEnd: eventEnd,
           status: 'active',
         },
       ]);
@@ -478,8 +503,12 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
   const handleRunGenerator = () => {
     setIsGenerating(true);
     setTimeout(() => {
+      const salesStartNow = formatFutureDateTimeLocal(0, 0, 0);
+      const earlyBirdEnd = formatFutureDateTimeLocal(7, 23, 59);
+      const eventStart = formatFutureDateTimeLocal(21, 8, 30);
+      const eventEnd = formatFutureDateTimeLocal(22, 17, 0);
       setIsGenerating(false);
-      setTitle('Southern Africa Digital Economy Summit 2026');
+      setTitle('Southern Africa Digital Economy Summit');
       setShortSummary('500 attendees exploring sovereign cloud, digital identity, and cross-border trade rails.');
       setCategory('Business & Summits');
       setFormat('hybrid');
@@ -487,6 +516,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
       setVenueAddress('161 Maude St, Sandton, Johannesburg');
       setVenueCity('Johannesburg');
       setVenueCountry('South Africa');
+      setStartDate(eventStart);
+      setEndDate(eventEnd);
       setCoverImage(techSummitImg);
       setCapacityCap(500);
       setCurrency('ZAR');
@@ -502,8 +533,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
           remaining: 150,
           minPerOrder: 1,
           maxPerOrder: 4,
-          salesStart: '2026-10-01T00:00',
-          salesEnd: '2026-11-01T23:59',
+          salesStart: salesStartNow,
+          salesEnd: earlyBirdEnd,
           status: 'active',
         },
         {
@@ -517,8 +548,8 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
           remaining: 250,
           minPerOrder: 1,
           maxPerOrder: 6,
-          salesStart: '2026-10-01T00:00',
-          salesEnd: '2026-11-20T08:00',
+          salesStart: salesStartNow,
+          salesEnd: eventStart,
           status: 'active',
         },
         {
@@ -532,12 +563,12 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
           remaining: 100,
           minPerOrder: 1,
           maxPerOrder: 4,
-          salesStart: '2026-10-01T00:00',
-          salesEnd: '2026-11-20T08:00',
+          salesStart: salesStartNow,
+          salesEnd: eventStart,
           status: 'active',
         },
       ]);
-      setSeoTitle('Southern Africa Digital Economy Summit 2026 | Johannesburg');
+      setSeoTitle('Southern Africa Digital Economy Summit | Johannesburg');
       setSeoDescription('Join 500+ leaders in Sandton for Southern Africa’s premier digital economy summit.');
       setCurrentStage('identity');
     }, 800);
@@ -772,8 +803,12 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
           format,
           description,
           coverImage: customBannerUrl || coverImage,
-          startDate: new Date(startDate || Date.now()).toISOString(),
-          endDate: new Date(endDate || Date.now() + 4 * 60 * 60 * 1000).toISOString(),
+          startDate: new Date(startDate || Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString(),
+          endDate: new Date(
+            endDate ||
+              (startDate ? new Date(startDate).getTime() : Date.now() + 14 * 24 * 60 * 60 * 1000) +
+                4 * 60 * 60 * 1000
+          ).toISOString(),
           timezone,
           venue: {
             name: venueName,
@@ -841,6 +876,22 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
         setSaveStatus('unsaved');
         setPublishError(publishResult.error || 'Unable to publish event to live platform.');
         return;
+      }
+
+      if (status === 'published') {
+        const recipientEmail = (currentUser?.email || resolvedOrganizer?.email || '').trim().toLowerCase();
+        const recipientName = resolvedOrganizer?.name || currentUser?.name || 'Organizer';
+        if (isValidEmail(recipientEmail)) {
+          void sendEventPublishedConfirmationEmail({
+            organizerEmail: recipientEmail,
+            organizerName: recipientName,
+            eventTitle: publishResult.event.title,
+            eventSlug: publishResult.event.slug,
+            eventDate: publishResult.event.startDate,
+            eventVenue: `${publishResult.event.venue.name}, ${publishResult.event.venue.city}`,
+            tierCount: publishResult.event.tickets.length,
+          });
+        }
       }
 
       setSaveStatus('saved');
@@ -1200,7 +1251,7 @@ export const CreateEventStudio: React.FC<CreateEventStudioProps> = ({
                       <div
                         key={evt.id}
                         onClick={() => {
-                          setTitle(`${evt.title} (2026 Edition)`);
+                          setTitle(`${evt.title} (Next Edition)`);
                           setShortSummary(evt.shortSummary || '');
                           setDescription(evt.description);
                           setCategory(evt.category);

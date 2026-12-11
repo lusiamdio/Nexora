@@ -106,15 +106,18 @@ export function parsePlatformLocation(
     }
   }
 
+  const hasStripeReturn = Boolean(params.get('session_id') && params.get('ref'));
+  const allowCheckout = hasCheckoutItems || hasStripeReturn;
+
   const checkoutMatch = pathname.match(/^\/events?\/([^/]+)\/checkout$/i);
   if (checkoutMatch) {
     const ref = decodeURIComponent(checkoutMatch[1]);
     const matched = events.find((e) => e.id === ref || e.slug === ref) || null;
     if (matched) {
       return {
-        view: hasCheckoutItems ? 'checkout' : 'event',
+        view: allowCheckout ? 'checkout' : 'event',
         event: matched,
-        normalizedPath: hasCheckoutItems
+        normalizedPath: allowCheckout
           ? `/events/${encodeURIComponent(resolveEventSlug(matched))}/checkout`
           : `/events/${encodeURIComponent(resolveEventSlug(matched))}`,
       };
@@ -137,7 +140,7 @@ export function parsePlatformLocation(
   }
 
   if (pathname === '/checkout') {
-    return hasCheckoutItems
+    return allowCheckout
       ? { view: 'checkout', event: null, normalizedPath: '/checkout' }
       : { view: 'marketplace', event: null, normalizedPath: '/' };
   }

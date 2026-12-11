@@ -94,6 +94,28 @@ export const Navbar: React.FC<NavbarProps> = ({
             </button>
           )}
 
+          {/* Scanner link: for scanner, gate_supervisor, organizer, and admin */}
+          {(currentUser?.role === 'scanner' ||
+            currentUser?.role === 'gate_supervisor' ||
+            currentUser?.role === 'organizer' ||
+            currentUser?.role === 'admin') && (
+            <button
+              type="button"
+              tabIndex={0}
+              aria-current={activeView === 'scanner' ? 'page' : undefined}
+              aria-label="Guest Ticket Scanner"
+              aria-description="Open gate check-in scanner and attendee verification console"
+              onClick={() => setActiveView('scanner')}
+              className={`cursor-pointer transition-colors whitespace-nowrap ${
+                activeView === 'scanner'
+                  ? (isDark ? 'text-white font-bold' : 'text-black font-bold')
+                  : (isDark ? 'hover:text-white' : 'hover:text-black')
+              }`}
+            >
+              Gate Scanner
+            </button>
+          )}
+
           {/* Admin link: directly connected to Super Admin */}
           {currentUser?.role === 'admin' && (
             <button
@@ -175,7 +197,22 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </button>
               )}
 
-              {/* Ticket Wallet Button - Visible to all logged-in roles (Buyer, Organizer, Admin) */}
+              {/* Scanner / Gate Supervisor Quick Action Button */}
+              {(currentUser.role === 'scanner' || currentUser.role === 'gate_supervisor') && (
+                <button
+                  onClick={() => setActiveView('scanner')}
+                  className={`hidden sm:flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer shadow-xs border ${
+                    activeView === 'scanner'
+                      ? (isDark ? 'bg-white text-black font-bold' : 'bg-black text-white font-bold')
+                      : (isDark ? 'bg-[#121214] hover:bg-[#1f1f24] text-white border-white/10' : 'bg-neutral-100 hover:bg-neutral-200 text-black border-black/10')
+                  }`}
+                  title="Guest Ticket Scanner"
+                >
+                  <span>Gate Scanner</span>
+                </button>
+              )}
+
+              {/* Ticket Wallet Button - Visible to all logged-in roles */}
               <button
                 type="button"
                 tabIndex={0}
@@ -249,9 +286,17 @@ export const Navbar: React.FC<NavbarProps> = ({
                       <strong className={`block truncate ${isDark ? 'text-white' : 'text-black'}`}>{currentUser.name}</strong>
                       <span className="text-[10px] capitalize font-mono opacity-80 flex items-center gap-1.5 mt-0.5">
                         <span className={`w-1.5 h-1.5 rounded-full ${
-                          currentUser.role === 'admin' ? 'bg-amber-400' : currentUser.role === 'organizer' ? 'bg-purple-400' : 'bg-blue-400'
+                          currentUser.role === 'admin'
+                            ? 'bg-amber-400'
+                            : currentUser.role === 'organizer'
+                              ? 'bg-purple-400'
+                              : currentUser.role === 'scanner' || currentUser.role === 'gate_supervisor'
+                                ? 'bg-emerald-400'
+                                : 'bg-blue-400'
                         }`} />
-                        {currentUser.role === 'attendee' ? 'Buyer (Attendee)' : `${currentUser.role} Account`}
+                        {currentUser.role === 'attendee'
+                          ? 'Buyer (Attendee)'
+                          : `${currentUser.role.replace(/_/g, ' ')} Account`}
                       </span>
                     </div>
 
@@ -281,6 +326,22 @@ export const Navbar: React.FC<NavbarProps> = ({
                       >
                         <span>Organizer Portal</span>
                         <span className="text-[10px] font-mono opacity-60">Manage</span>
+                      </button>
+                    )}
+
+                    {/* Scanner, Gate Supervisor, Organizer & Admin: Gate Scanner */}
+                    {(currentUser.role === 'scanner' ||
+                      currentUser.role === 'gate_supervisor' ||
+                      currentUser.role === 'organizer' ||
+                      currentUser.role === 'admin') && (
+                      <button
+                        onClick={() => { setActiveView('scanner'); setShowUserDropdown(false); }}
+                        className={`w-full text-left px-4 py-2 text-xs font-semibold cursor-pointer flex items-center justify-between ${
+                          isDark ? 'text-white hover:bg-neutral-900' : 'text-black hover:bg-neutral-100'
+                        }`}
+                      >
+                        <span>Guest Ticket Scanner</span>
+                        <span className="text-[10px] font-mono opacity-60">Gate</span>
                       </button>
                     )}
 
@@ -426,6 +487,21 @@ export const Navbar: React.FC<NavbarProps> = ({
                     }`}
                   >
                     Organizer Portal
+                  </button>
+                )}
+
+                {/* Guest Ticket Scanner: visible to scanner, gate_supervisor, organizer, and admin */}
+                {(currentUser?.role === 'scanner' ||
+                  currentUser?.role === 'gate_supervisor' ||
+                  currentUser?.role === 'organizer' ||
+                  currentUser?.role === 'admin') && (
+                  <button
+                    onClick={() => { setActiveView('scanner'); setShowRoleDropdown(false); }}
+                    className={`w-full text-left px-4 py-2 text-xs ${
+                      isDark ? 'text-white hover:bg-neutral-900' : 'text-black hover:bg-neutral-100'
+                    }`}
+                  >
+                    Guest Ticket Scanner
                   </button>
                 )}
 

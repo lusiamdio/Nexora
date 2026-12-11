@@ -777,12 +777,58 @@ GRANT EXECUTE ON FUNCTION public.expire_stale_orders() TO service_role;
 REVOKE ALL ON FUNCTION public.record_quicket_sync(UUID, TEXT, TEXT, UUID, JSONB, TEXT) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.record_quicket_sync(UUID, TEXT, TEXT, UUID, JSONB, TEXT) TO authenticated, service_role;
 
--- Realtime broadcasts for new payment & EFT settlement tables
+-- Realtime broadcasts for live events, ticket tiers, payments & EFT settlement tables
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.events; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.ticket_tiers; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.organizer_profiles; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.community_highlights; EXCEPTION WHEN duplicate_object THEN NULL; END;
     BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.payment_sessions; EXCEPTION WHEN duplicate_object THEN NULL; END;
     BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.eft_settlement_batches; EXCEPTION WHEN duplicate_object THEN NULL; END;
     BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.quicket_guest_passes; EXCEPTION WHEN duplicate_object THEN NULL; END;
   END IF;
 END $$;
+
+-- Community Pulse 7-day auto-expiry migration & cleanup RPC
+ALTER TABLE public.community_highlights
+  ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ NOT NULL DEFAULT (timezone('utc'::text, now()) + interval '7 days');
+
+ALTER TABLE public.community_highlights
+  ALTER COLUMN author_avatar SET DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_community_highlights_created_at ON public.community_highlights (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_community_highlights_expires_at ON public.community_highlights (expires_at);
+
+DROP POLICY IF EXISTS "Community pulse readable by all" ON public.community_highlights;
+CREATE POLICY "Community pulse readable by all"
+  ON public.community_highlights FOR SELECT
+  USING (
+    created_at >= timezone('utc'::text, now()) - interval '7 days'
+    AND (expires_at IS NULL OR expires_at > timezone('utc'::text, now()))
+  );
+
+DROP POLICY IF EXISTS "Service role full access on community_highlights" ON public.community_highlights;
+CREATE POLICY "Service role full access on community_highlights"
+  ON public.community_highlights FOR ALL TO service_role
+  USING (true) WITH CHECK (true);
+
+CREATE OR REPLACE FUNCTION public.cleanup_expired_community_highlights()
+RETURNS INTEGER
+SECURITY DEFINER
+SET search_path = public, pg_temp
+LANGUAGE plpgsql AS $$
+DECLARE
+  v_deleted INTEGER := 0;
+BEGIN
+  DELETE FROM public.community_highlights
+  WHERE created_at < timezone('utc'::text, now()) - interval '7 days'
+     OR (expires_at IS NOT NULL AND expires_at <= timezone('utc'::text, now()));
+  GET DIAGNOSTICS v_deleted = ROW_COUNT;
+  RETURN v_deleted;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.cleanup_expired_community_highlights() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.cleanup_expired_community_highlights() TO service_role;

@@ -25,7 +25,7 @@ import { Event, Order, Ticket, AuthUser } from '../../types';
 import { store } from '../../lib/store';
 import { formatCurrency, formatEventDate, formatEventTime } from '../../lib/currencies';
 import { isSafeHttpsUrl, isValidEmail } from '../../lib/security';
-import { sendTicketConfirmationEmail } from '../../lib/supabase';
+import { recoverStripeOrderFromServer, sendTicketConfirmationEmail } from '../../lib/supabase';
 import {
   fetchPaymentGatewayStatus,
   initializeGatewayPayment,
@@ -130,6 +130,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
   const [issuedTickets, setIssuedTickets] = useState<Ticket[]>([]);
   const [ticketQrs, setTicketQrs] = useState<Record<string, string>>({});
   const [isProcessing, setIsProcessing] = useState(false);
+  const stripeReturnProcessedRef = React.useRef(false);
 
   useEffect(() => {
     void fetchPaymentGatewayStatus().then((status) => {
@@ -371,10 +372,16 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
   const completeVerifiedIssuance = async (
     reservedOrder: Order,
     provider: Order['paymentProvider'],
-    methodLabel: string
+    methodLabel: string,
+    gatewayReference?: string
   ) => {
     setSettlementStageIdx(2);
-    const finalizeRes = await store.finalizeOrderPaymentAsync(reservedOrder.id, provider, methodLabel);
+    const finalizeRes = await store.finalizeOrderPaymentAsync(
+      reservedOrder.id,
+      provider,
+      methodLabel,
+      gatewayReference
+    );
     if (!finalizeRes.success || finalizeRes.tickets.length === 0) {
       throw new Error(finalizeRes.error || 'Payment settlement failed. No funds were captured.');
     }
@@ -413,6 +420,20 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       })),
     });
 
+    try {
+      sessionStorage.removeItem('nexora_pending_stripe_checkout');
+      const currentParams = new URLSearchParams(window.location.search);
+      if (currentParams.has('session_id') || currentParams.has('ref')) {
+        window.history.replaceState(
+          { view: 'checkout', eventId: event.id },
+          '',
+          window.location.pathname
+        );
+      }
+    } catch {
+      // Non-fatal
+    }
+
     setPendingGatewayTx(null);
     await new Promise(r => window.setTimeout(r, 220));
     setStep(4);
@@ -449,7 +470,8 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
           pendingGatewayTx.provider,
           verifyRes.gatewayReference
             ? `${pendingGatewayTx.methodLabel} · Ref ${verifyRes.gatewayReference}`
-            : pendingGatewayTx.methodLabel
+            : pendingGatewayTx.methodLabel,
+          pendingGatewayTx.gatewayReference || verifyRes.gatewayReference
         );
       } else if (verifyRes.status === 'failed') {
         setPendingGatewayTx(null);
@@ -468,6 +490,105 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
       setIsVerifyingPayment(false);
     }
   };
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || stripeReturnProcessedRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const sessionId = params.get('session_id')?.trim();
+    const orderRef = params.get('ref')?.trim();
+    if (!sessionId || !orderRef) return;
+
+    stripeReturnProcessedRef.current = true;
+    setStep(3);
+    setSettlementStageIdx(1);
+    setIsVerifyingPayment(true);
+    setVerificationNotice('Confirming Stripe Checkout authorization...');
+
+    void (async () => {
+      try {
+        let matchedOrder: Order | null = null;
+        let methodLabel = `Bank Card (${cardProcessorLabel})`;
+
+        try {
+          const raw = sessionStorage.getItem('nexora_pending_stripe_checkout');
+          if (raw) {
+            const parsed = JSON.parse(raw) as {
+              order?: Order;
+              methodLabel?: string;
+            };
+            if (parsed?.order?.orderReference === orderRef) {
+              matchedOrder = parsed.order;
+              if (parsed.methodLabel) methodLabel = parsed.methodLabel;
+            }
+          }
+        } catch {
+          // Non-fatal
+        }
+
+        const recovered = await recoverStripeOrderFromServer({
+          sessionId,
+          orderReference: orderRef,
+        });
+
+        const effectiveOrder = recovered.order || matchedOrder;
+        if (!effectiveOrder) {
+          throw new Error(recovered.error || 'Unable to locate checkout order for this Stripe session.');
+        }
+
+        store.registerOrderSnapshot(effectiveOrder);
+        setOrder(effectiveOrder);
+        setName(effectiveOrder.customerName);
+        setEmail(effectiveOrder.customerEmail);
+        if (effectiveOrder.customerPhone) setPhone(effectiveOrder.customerPhone);
+
+        if (recovered.recovered && recovered.paid) {
+          await completeVerifiedIssuance(
+            effectiveOrder,
+            'stripe_card',
+            recovered.paymentIntentId
+              ? `${methodLabel} · Ref ${recovered.paymentIntentId}`
+              : methodLabel,
+            sessionId
+          );
+          return;
+        }
+
+        const verifyRes = await verifyGatewayPayment({
+          provider: 'stripe_card',
+          orderReference: effectiveOrder.orderReference,
+          gatewayReference: sessionId,
+          amountMinor: effectiveOrder.totalMinor,
+          currency: effectiveOrder.currency,
+        });
+
+        if (verifyRes.verified) {
+          await completeVerifiedIssuance(
+            effectiveOrder,
+            'stripe_card',
+            verifyRes.gatewayReference ? `${methodLabel} · Ref ${verifyRes.gatewayReference}` : methodLabel,
+            sessionId
+          );
+        } else {
+          setPendingGatewayTx({
+            order: effectiveOrder,
+            provider: 'stripe_card',
+            methodLabel,
+            mode: 'redirect',
+            gatewayReference: sessionId,
+          });
+          setVerificationNotice(
+            verifyRes.message ||
+              'Stripe authorization is still pending. Click Verify Payment & Issue Passes to retry.'
+          );
+        }
+      } catch (err: any) {
+        setFormError(err?.message || 'Unable to verify your Stripe Checkout session.');
+        setStep(2);
+      } finally {
+        setIsVerifyingPayment(false);
+      }
+    })();
+  }, []);
 
   useEffect(() => {
     if (step !== 3 || !pendingGatewayTx) return;
@@ -549,6 +670,26 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
         throw new Error(
           initRes.error || 'Live payment gateway is not configured for this rail yet.'
         );
+      }
+
+      if (typeof window !== 'undefined') {
+        try {
+          sessionStorage.setItem(
+            'nexora_pending_stripe_checkout',
+            JSON.stringify({
+              eventId: event.id,
+              event,
+              selectedItems,
+              order: orderRes.order,
+              provider: gatewayProvider,
+              methodLabel,
+              gatewayReference: initRes.gatewayReference,
+              savedAt: Date.now(),
+            })
+          );
+        } catch {
+          // Non-fatal
+        }
       }
 
       setPendingGatewayTx({

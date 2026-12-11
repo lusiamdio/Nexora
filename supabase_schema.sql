@@ -670,8 +670,12 @@ CREATE TABLE IF NOT EXISTS public.community_highlights (
   rating INTEGER CHECK (rating >= 1 AND rating <= 5),
   likes_count INTEGER NOT NULL DEFAULT 0,
   city TEXT NOT NULL DEFAULT 'Cape Town',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
+  created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+  expires_at TIMESTAMPTZ NOT NULL DEFAULT (timezone('utc'::text, now()) + interval '7 days')
 );
+
+CREATE INDEX IF NOT EXISTS idx_community_highlights_created_at ON public.community_highlights (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_community_highlights_expires_at ON public.community_highlights (expires_at);
 
 -- ----------------------------------------------------------------------------
 -- 3.20 IMMUTABLE AUDIT LOGS (Super Admin Governance)
@@ -1549,7 +1553,10 @@ CREATE POLICY "Only admins manage announcements"
 
 CREATE POLICY "Community pulse readable by all"
   ON public.community_highlights FOR SELECT
-  USING (true);
+  USING (
+    created_at >= timezone('utc'::text, now()) - interval '7 days'
+    AND (expires_at IS NULL OR expires_at > timezone('utc'::text, now()))
+  );
 
 CREATE POLICY "Only admins can read webhook logs"
   ON public.webhook_logs FOR SELECT
@@ -2369,6 +2376,19 @@ INSERT INTO public.country_launch_gates (
 ('RW', 'Rwanda', '🇷🇼', 'RWF', 2, true, true, true, true, true, true, true, true, true, true, ARRAY['stripe_card']::payment_provider[]),
 ('EG', 'Egypt', '🇪🇬', 'USD', 3, true, true, true, true, true, true, true, true, true, true, ARRAY['stripe_card']::payment_provider[])
 ON CONFLICT (country_code) DO NOTHING;
+
+-- ============================================================================
+-- 8. REALTIME PUBLICATION FOR LIVE ORGANIZER EVENT PUBLISHING
+-- ============================================================================
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.events; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.ticket_tiers; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.organizer_profiles; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.community_highlights; EXCEPTION WHEN duplicate_object THEN NULL; END;
+  END IF;
+END $$;
 
 -- ============================================================================
 -- END OF NEXORA SUPABASE SCHEMA

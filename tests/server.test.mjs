@@ -1085,5 +1085,223 @@ test('payment gateway endpoints support only Stripe and enforce validation, HMAC
   assert.equal((await eftDup.json()).duplicate, true);
 });
 
+test('community pulse endpoints validate photos/handles/comments and assign a 7-day expiry', async (t) => {
+  const socket = createServer();
+  await new Promise(resolve => socket.listen(0, '127.0.0.1', resolve));
+  const port = socket.address().port;
+  await new Promise(resolve => socket.close(resolve));
 
+  const child = spawn(process.execPath, ['server.ts'], {
+    env: {
+      ...process.env,
+      NODE_ENV: 'production',
+      PORT: String(port),
+      SUPERADMIN_PASSKEY: superAdminPasskey,
+    },
+    stdio: 'ignore',
+  });
+  t.after(() => child.kill());
+
+  const base = `http://127.0.0.1:${port}`;
+  let ready = false;
+  for (let i = 0; i < 100; i++) {
+    try {
+      if ((await fetch(`${base}/api/health`)).ok) {
+        ready = true;
+        break;
+      }
+    } catch {}
+    await delay(50);
+  }
+  assert.ok(ready, 'community pulse test server should start');
+
+  const getRes = await fetch(`${base}/api/community/highlights`);
+  assert.equal(getRes.status, 200);
+  const getJson = await getRes.json();
+  assert.ok(Array.isArray(getJson.highlights));
+
+  // Reject missing X-Requested-With / cross-site post
+  assert.equal(
+    (
+      await fetch(`${base}/api/community/highlights`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).status,
+    403
+  );
+
+  // Reject unsafe SVG/URL image payload
+  assert.equal(
+    (
+      await fetch(`${base}/api/community/highlights`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-requested-with': 'NexoraWeb' },
+        body: JSON.stringify({
+          authorName: 'Thabo',
+          authorHandle: 'thabo_za',
+          platform: 'instagram',
+          quote: 'Amazing sound and stage lighting!',
+          imageUrl: 'javascript:alert(1)',
+        }),
+      })
+    ).status,
+    400
+  );
+
+  // Valid creation normalizes @handle and sets exact 7-day expiresAt window
+  const createRes = await fetch(`${base}/api/community/highlights`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-requested-with': 'NexoraWeb' },
+    body: JSON.stringify({
+      authorName: 'Thabo Mokoena',
+      authorHandle: 'thabo_za',
+      platform: 'instagram',
+      quote: 'Unforgettable live set and effortless QR check-in at the gate.',
+      imageUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/',
+      city: 'Cape Town',
+      rating: 5,
+    }),
+  });
+  assert.equal(createRes.status, 201);
+  const createdJson = await createRes.json();
+  assert.equal(createdJson.highlight.authorHandle, '@thabo_za');
+  const ttlMs =
+    new Date(createdJson.highlight.expiresAt).getTime() -
+    new Date(createdJson.highlight.createdAt).getTime();
+  assert.ok(Math.abs(ttlMs - 7 * 24 * 60 * 60 * 1000) < 5000);
+});
+
+test('event publish email and authoritative order routes enforce CSRF, validation, and fail-closed gateway guards', async (t) => {
+  const socket = createServer();
+  await new Promise(resolve => socket.listen(0, '127.0.0.1', resolve));
+  const port = socket.address().port;
+  await new Promise(resolve => socket.close(resolve));
+
+  const childEnv = {
+    ...process.env,
+    NODE_ENV: 'production',
+    PORT: String(port),
+    SUPERADMIN_PASSKEY: superAdminPasskey,
+  };
+  delete childEnv.SUPABASE_SERVICE_ROLE_KEY;
+  delete childEnv.STRIPE_SECRET_KEY;
+
+  const child = spawn(process.execPath, ['server.ts'], {
+    env: childEnv,
+    stdio: 'ignore',
+  });
+  t.after(() => child.kill());
+
+  const base = `http://127.0.0.1:${port}`;
+  let ready = false;
+  for (let i = 0; i < 100; i++) {
+    try {
+      if ((await fetch(`${base}/api/health`)).ok) {
+        ready = true;
+        break;
+      }
+    } catch {}
+    await delay(50);
+  }
+  assert.ok(ready, 'orders and email test server should start');
+
+  const postWithHeaders = (path, headers, payload) =>
+    fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(payload),
+    });
+
+  // 1. /api/email/send-event-published rejects missing X-Requested-With / Origin (403) and invalid inputs (400)
+  assert.equal(
+    (
+      await postWithHeaders('/api/email/send-event-published', {}, {
+        organizerEmail: 'org@nexora.events',
+        eventTitle: 'Cape Town Live Fest',
+      })
+    ).status,
+    403
+  );
+  assert.equal(
+    (
+      await postWithHeaders('/api/email/send-event-published', { 'x-requested-with': 'NexoraWeb' }, {
+        organizerEmail: 'invalid-email',
+        eventTitle: 'Cape Town Live Fest',
+      })
+    ).status,
+    400
+  );
+  assert.equal(
+    (
+      await postWithHeaders('/api/email/send-event-published', { 'x-requested-with': 'NexoraWeb' }, {
+        organizerEmail: 'org@nexora.events',
+        eventTitle: 'X',
+      })
+    ).status,
+    400
+  );
+
+  const publishEmailOk = await postWithHeaders(
+    '/api/email/send-event-published',
+    { 'x-requested-with': 'NexoraWeb' },
+    {
+      organizerEmail: 'org@nexora.events',
+      organizerName: 'Steyn Organizer',
+      eventTitle: 'Cape Town Live Fest 2027',
+      eventSlug: 'cape-town-live-fest-2027',
+      tierCount: 3,
+    }
+  );
+  assert.equal(publishEmailOk.status, 200);
+  const publishEmailJson = await publishEmailOk.json();
+  assert.equal(typeof publishEmailJson.delivered, 'boolean');
+
+  // 2. /api/orders/create enforces CSRF (403) and fails closed without SUPABASE_SERVICE_ROLE_KEY (503)
+  assert.equal((await postWithHeaders('/api/orders/create', {}, {})).status, 403);
+  assert.equal(
+    (
+      await postWithHeaders('/api/orders/create', { 'x-requested-with': 'NexoraWeb' }, {
+        eventId: '11111111-1111-4111-8111-111111111111',
+        customerName: 'Guest Buyer',
+        customerEmail: 'guest@nexora.events',
+        items: [{ tierId: '22222222-2222-4222-8222-222222222222', quantity: 1 }],
+      })
+    ).status,
+    503
+  );
+
+  // 3. /api/orders/finalize enforces CSRF (403) and fails closed without SUPABASE_SERVICE_ROLE_KEY (503)
+  assert.equal((await postWithHeaders('/api/orders/finalize', {}, {})).status, 403);
+  assert.equal(
+    (
+      await postWithHeaders('/api/orders/finalize', { 'x-requested-with': 'NexoraWeb' }, {
+        orderId: '33333333-3333-4333-8333-333333333333',
+      })
+    ).status,
+    503
+  );
+
+  // 4. /api/orders/recover-stripe-return enforces CSRF (403), sessionId/ref format (400), and Stripe gateway presence (503)
+  assert.equal((await postWithHeaders('/api/orders/recover-stripe-return', {}, {})).status, 403);
+  assert.equal(
+    (
+      await postWithHeaders('/api/orders/recover-stripe-return', { 'x-requested-with': 'NexoraWeb' }, {
+        sessionId: 'bad_session',
+        orderReference: 'NX-123456',
+      })
+    ).status,
+    400
+  );
+  assert.equal(
+    (
+      await postWithHeaders('/api/orders/recover-stripe-return', { 'x-requested-with': 'NexoraWeb' }, {
+        sessionId: 'cs_test_1234567890abcdef',
+        orderReference: 'NX-123456-AB',
+      })
+    ).status,
+    503
+  );
+});
 

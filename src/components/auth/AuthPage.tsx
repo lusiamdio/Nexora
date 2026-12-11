@@ -19,11 +19,12 @@ import {
 } from 'lucide-react';
 import { AuthUser } from '../../types';
 import { store } from '../../lib/store';
-import { supabase, isSupabaseConfigured } from '../../lib/supabase';
+import { supabase, isSupabaseConfigured, fetchUserRoleFromSupabase } from '../../lib/supabase';
 import {
   isValidEmail,
   sanitizeText,
   sanitizeSelfSignupRole,
+  normalizePlatformRole,
   registerLocalCredential,
   verifyLocalCredential,
   generateStrongPassword,
@@ -184,20 +185,20 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             return;
           }
 
-          setIsLoading(false);
-          const rawMetaRole = data.user.user_metadata?.role;
-          const userMetaRole: AuthUser['role'] =
-            rawMetaRole === 'organizer' || rawMetaRole === 'admin' || rawMetaRole === 'scanner'
-              ? rawMetaRole
-              : 'attendee';
+          const resolvedRole = await fetchUserRoleFromSupabase(
+            data.user.id,
+            data.user.user_metadata?.role
+          );
+          const safeResolvedRole: AuthUser['role'] = normalizePlatformRole(resolvedRole, 'attendee');
 
+          setIsLoading(false);
           const authenticatedUser: AuthUser = {
             id: data.user.id,
             name: sanitizeText(data.user.user_metadata?.full_name, 100) || cleanEmail.split('@')[0],
             email: data.user.email || cleanEmail,
-            role: userMetaRole,
+            role: safeResolvedRole,
             provider: 'supabase',
-            organizationId: userMetaRole === 'organizer' ? 'org-' + data.user.id.slice(0, 8) : undefined,
+            organizationId: safeResolvedRole === 'organizer' ? 'org-' + data.user.id.slice(0, 8) : undefined,
           };
           store.setCurrentUser(authenticatedUser);
           onAuthenticated(authenticatedUser);

@@ -193,10 +193,16 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const finalizeVerifiedModalOrder = async (
     reservedOrder: Order,
     provider: Order['paymentProvider'],
-    methodLabel: string
+    methodLabel: string,
+    gatewayReference?: string
   ) => {
     setProcessingStatus('Crediting Organizer Nexora Wallet & issuing cryptographic passes...');
-    const finalizeRes = await store.finalizeOrderPaymentAsync(reservedOrder.id, provider, methodLabel);
+    const finalizeRes = await store.finalizeOrderPaymentAsync(
+      reservedOrder.id,
+      provider,
+      methodLabel,
+      gatewayReference
+    );
 
     if (finalizeRes.success && finalizeRes.tickets.length > 0) {
       const finalOrder = finalizeRes.order || reservedOrder;
@@ -230,6 +236,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       }
       setQrCodeUrls(urls);
       setPendingGatewayTx(null);
+      try {
+        sessionStorage.removeItem('nexora_pending_stripe_checkout');
+      } catch {}
 
       try {
         confetti({
@@ -265,7 +274,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           pendingGatewayTx.provider,
           verifyRes.gatewayReference
             ? `${pendingGatewayTx.methodLabel} · Ref ${verifyRes.gatewayReference}`
-            : pendingGatewayTx.methodLabel
+            : pendingGatewayTx.methodLabel,
+          pendingGatewayTx.gatewayReference || verifyRes.gatewayReference
         );
       } else if (verifyRes.status === 'failed') {
         setPendingGatewayTx(null);
@@ -332,6 +342,26 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       setCheckoutError(initRes.error || 'Stripe secret key is not configured for this checkout.');
       setStep(2);
       return;
+    }
+
+    if (typeof window !== 'undefined') {
+      try {
+        sessionStorage.setItem(
+          'nexora_pending_stripe_checkout',
+          JSON.stringify({
+            eventId: event.id,
+            event,
+            selectedItems,
+            order,
+            provider: gatewayProvider,
+            methodLabel: resolvedMethod,
+            gatewayReference: initRes.gatewayReference,
+            savedAt: Date.now(),
+          })
+        );
+      } catch {
+        // Non-fatal
+      }
     }
 
     setProcessingStatus(
